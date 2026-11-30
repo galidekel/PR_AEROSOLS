@@ -120,7 +120,14 @@ def main():
         dropout=cfg["dropout"], out_dim=cfg["out_dim"], T_in=cfg["t_in"],
         H_route=route_da.shape[2], W_route=route_da.shape[3], use_doy=USE_DOY,
     ).to(device)
-    model.load_state_dict(ckpt["model_state"], strict=False)
+    missing, unexpected = model.load_state_dict(ckpt["model_state"], strict=False)
+    log(f"ckpt {args.checkpoint}: epoch={ckpt.get('epoch')} val_loss={ckpt.get('val_loss')}  "
+        f"missing keys={len(missing)} unexpected={len(unexpected)}  target_tf={'identity' if TargetTransform.from_dict(ckpt.get('target_tf')).identity else 'transformed'}")
+    cc = ckpt.get("config") or {}
+    diff = {k: (cc[k], cfg.get(k)) for k in cc if k in cfg and cc[k] != cfg.get(k) and k not in ("run_name",)}
+    log(f"config keys that differ (checkpoint vs yaml): {diff if diff else 'none'}")
+    if missing or unexpected:
+        log(f"  missing[:5]={list(missing)[:5]} unexpected[:5]={list(unexpected)[:5]}")
     model.eval()
 
     # ── Resolve specs -> channel index lists ────────────────────────────────
@@ -227,6 +234,7 @@ def main():
                      "pct_of_clim_gap": 100 * d_i.mean() / max(mse_clim - mse_base, 1e-12)})
     res = pd.DataFrame(rows).sort_values("dMSE", ascending=False)
     res.to_csv(out_dir / "ablation.csv", index=False)
+    pd.DataFrame({"date": vdates, "target": y_all, "se_intact": se_base}).to_csv(out_dir / "intact_per_day.csv", index=False)
     log("\n" + res.to_string(index=False, float_format=lambda x: f"{x:.5f}"))
     with open(out_dir / "ablation_summary.txt", "w") as f:
         f.write(f"mode={args.mode} repeats={n_rep} val_days={n_val}\n"
