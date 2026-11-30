@@ -236,7 +236,10 @@ def main():
                      "pct_of_clim_gap": 100 * d_i.mean() / max(mse_clim - mse_base, 1e-12)})
     res = pd.DataFrame(rows).sort_values("dMSE", ascending=False)
     res.to_csv(out_dir / "ablation.csv", index=False)
-    pd.DataFrame({"date": vdates, "target": y_all, "se_intact": se_base}).to_csv(out_dir / "intact_per_day.csv", index=False)
+    pdy = pd.DataFrame({"date": pd.to_datetime(vdates).normalize(), "target": y_all, "se_intact": se_base})
+    for k in specs:
+        pdy[f"se_{k}"] = se_abl[k].mean(axis=0)          # mean over the shuffle repeats
+    pdy.to_csv(out_dir / "per_day.csv", index=False)      # per-day squared errors: lets us split the ablation by aerosol type etc.
     log("\n" + res.to_string(index=False, float_format=lambda x: f"{x:.5f}"))
     with open(out_dir / "ablation_summary.txt", "w") as f:
         f.write(f"mode={args.mode} repeats={n_rep} val_days={n_val}\n"
