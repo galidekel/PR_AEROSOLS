@@ -119,6 +119,8 @@ def main():
         num_heads_space=cfg["num_heads_space"], num_heads_fusion=cfg["num_heads_fusion"],
         dropout=cfg["dropout"], out_dim=cfg["out_dim"], T_in=cfg["t_in"],
         H_route=route_da.shape[2], W_route=route_da.shape[3], use_doy=USE_DOY,
+        fusion=(ckpt.get("config") or {}).get("fusion", cfg.get("fusion", "attn")),
+        concat_dim=int((ckpt.get("config") or {}).get("concat_dim", cfg.get("concat_dim", 8))),
     ).to(device)
     missing, unexpected = model.load_state_dict(ckpt["model_state"], strict=False)
     log(f"ckpt {args.checkpoint}: epoch={ckpt.get('epoch')} val_loss={ckpt.get('val_loss')}  "

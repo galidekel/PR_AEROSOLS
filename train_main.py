@@ -1046,6 +1046,7 @@ def main():
         H_route=route_da.shape[2],
         W_route=route_da.shape[3],
         use_doy=bool(cfg.get("use_doy", False)),
+        fusion=cfg.get("fusion", "attn"), concat_dim=int(cfg.get("concat_dim", 8)),
     ).to(device)
     if cfg.get("use_doy", False):
         primary_full.set_use_doy(True)

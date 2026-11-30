@@ -237,8 +237,13 @@ class PRAfricaDustRouteMeteoNet(nn.Module):
         H_route: int = 180,
         W_route: int = 480,
         use_doy: bool = False,
+        fusion: str = "attn",        # "attn": PR token cross-attends over the tokens (Gate 2).  "concat": project each token
+        concat_dim: int = 8,         #         to concat_dim, concatenate all, MLP head (no attention weights)
     ):
         super().__init__()
+        if fusion not in ("attn", "concat"):
+            raise ValueError(f"fusion must be 'attn' or 'concat', got {fusion!r}")
+        self.fusion = fusion
         self.use_doy = use_doy   # extra Gate-2 token from (sin, cos) of the day of year
 
         if not station_names:
@@ -269,13 +274,19 @@ class PRAfricaDustRouteMeteoNet(nn.Module):
         if use_doy:
             self.doy_proj = nn.Sequential(nn.Linear(2, embed_dim), nn.LayerNorm(embed_dim))
 
-        self.pr_to_fused = CrossAttentionGate(
-            embed_dim=embed_dim,
-            num_heads=num_heads_fusion,
-            dropout=dropout,
-        )
+        if fusion == "attn":
+            self.pr_to_fused = CrossAttentionGate(
+                embed_dim=embed_dim,
+                num_heads=num_heads_fusion,
+                dropout=dropout,
+            )
+            fused_dim = embed_dim
+        else:
+            n_tok = 1 + len(route_channel_names) + (1 if use_doy else 0)     # dust + channels (+ doy)
+            self.tok_proj = nn.Sequential(nn.Linear(embed_dim, concat_dim), nn.LayerNorm(concat_dim))   # shared by all tokens
+            fused_dim = n_tok * concat_dim                                    # identity = slot position
 
-        head_in = embed_dim + (aeronet_dim if use_aeronet_at_t else 0)
+        head_in = fused_dim + (aeronet_dim if use_aeronet_at_t else 0)
 
         def make_head():
             return nn.Sequential(
@@ -317,10 +328,13 @@ class PRAfricaDustRouteMeteoNet(nn.Module):
                 raise ValueError("use_doy=True but doy=None")
             S_all = torch.cat([S_all, self.doy_proj(doy.to(S_all.dtype)).unsqueeze(1)], dim=1)   # [B, 2 + C_r, D]
 
-        pr = self.pr_token.view(1, 1, -1).expand(B, 1, -1)
-        z, attn_fusion = self.pr_to_fused(pr, S_all, need_weights=return_attn)
-
-        z0 = z[:, 0, :]   # [B, D]
+        if self.fusion == "attn":
+            pr = self.pr_token.view(1, 1, -1).expand(B, 1, -1)
+            z, attn_fusion = self.pr_to_fused(pr, S_all, need_weights=return_attn)
+            z0 = z[:, 0, :]   # [B, D]
+        else:
+            z0 = self.tok_proj(S_all).flatten(1)      # [B, n_tok * concat_dim]; fixed slot per token
+            attn_fusion = None                         # no fusion attention in this mode
 
         if self.use_aeronet_at_t:
             if aeronet_t is None:
