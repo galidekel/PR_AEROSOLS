@@ -164,6 +164,8 @@ def main():
         else:
             log(f"skipping {s!r}: not a route channel")
     log(f"ablating: { {k: (v if isinstance(v, str) else len(v)) for k, v in specs.items()} }  (mode={args.mode})")
+    if not specs:
+        raise SystemExit(f"no channels to ablate from --channels {args.channels!r} (use e.g. pv_700 \"pv_*\" dust, or `all`)")
 
     rng = np.random.default_rng(args.seed)
     use_donor = args.mode in ("shuffle", "shuffle_season")
