@@ -242,7 +242,7 @@ def main():
                 log(f"Gate 1 grid: Tp={Tp} Hp={Hp} Wp={Wp}  |  Gate 2 tokens: {fusion_token_names}")
 
             # -- Gate 2: fusion weights, kept per-sample (small: N x (1+C_r)) --
-            fw = attn_fusion.squeeze(1).cpu().numpy()   # [B, 1+C_r]
+            fw = attn_fusion.squeeze(1).cpu().numpy() if attn_fusion is not None else None   # [B, 1+C_r]; None for fusion="concat"
             start = batch_idx * cfg["batch_size"]
             for k in range(bs):
                 row = {
@@ -250,7 +250,8 @@ def main():
                     "pred":   float(preds[k]),
                     "target": float(tgts[k]),
                 }
-                row.update({name: float(fw[k, i]) for i, name in enumerate(fusion_token_names)})
+                if fw is not None:
+                    row.update({name: float(fw[k, i]) for i, name in enumerate(fusion_token_names)})
                 fusion_rows.append(row)
 
             # -- Gate 1: per-channel space-time attention, accumulated as running mean --
@@ -276,10 +277,13 @@ def main():
     fusion_df.to_csv(fusion_csv, index=False)
     log(f"saved {fusion_csv}  ({len(fusion_df)} rows)")
 
-    mean_importance = fusion_df[fusion_token_names].mean().sort_values(ascending=False)
-    log("Gate 2 mean attention weight per token (sorted):")
-    for name, val in mean_importance.items():
-        log(f"    {name:25s} {val:.4f}")
+    if fusion_token_names and all(n in fusion_df.columns for n in fusion_token_names):
+        mean_importance = fusion_df[fusion_token_names].mean().sort_values(ascending=False)
+        log("Gate 2 mean attention weight per token (sorted):")
+        for name, val in mean_importance.items():
+            log(f"    {name:25s} {val:.4f}")
+    else:
+        log("no Gate 2 attention in this model (fusion=concat): fusion_weights.csv holds only date, pred, target")
 
     # ── Save Gate 1 (per-channel space-time) aggregated maps — npz ─────────
     npz_path = out_dir / "route_attention.npz"
