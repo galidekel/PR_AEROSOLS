@@ -134,7 +134,17 @@ def main():
 
     # ── Resolve specs -> channel index lists ────────────────────────────────
     specs = {}
+    expanded = []
     for s in args.channels:
+        if s == "all":                      # every route channel individually + dust (+ doy)
+            expanded += list(route_channel_names) + ["dust"] + (["doy"] if USE_DOY else [])
+        elif s == "groups":                 # variable groups (u_*, v_*, ...) and pressure-level groups (*_700, ...)
+            vars_ = sorted({n.split("_")[0] for n in route_channel_names if n.rsplit("_", 1)[-1].isdigit()})
+            lvls = sorted({n.rsplit("_", 1)[-1] for n in route_channel_names if n.rsplit("_", 1)[-1].isdigit()}, key=int)
+            expanded += [f"{v}_*" for v in vars_] + [f"*_{l}" for l in lvls]
+        else:
+            expanded.append(s)
+    for s in expanded:
         if s == "dust":
             specs[s] = "dust"
         elif s == "doy":
@@ -142,8 +152,9 @@ def main():
                 specs[s] = "doy"
             else:
                 log("skipping 'doy': the model has no day-of-year token")
-        elif s.endswith("*"):
-            idx = [i for i, n in enumerate(route_channel_names) if n.startswith(s[:-1])]
+        elif s.endswith("*") or s.startswith("*"):
+            idx = [i for i, n in enumerate(route_channel_names)
+                   if (n.startswith(s[:-1]) if s.endswith("*") else n.endswith(s[1:]))]
             if idx:
                 specs[s] = idx
             else:
