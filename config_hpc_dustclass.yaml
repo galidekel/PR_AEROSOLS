@@ -96,3 +96,4 @@ pos_weight: 1.0                # extra weight of dust days in the BCE
 report_seasons: false          # true: also print AUC/Brier per season every epoch (default: whole validation set only; do the season split afterwards on val_pred_dust.csv)
 min_dust_days: 15              # (report_seasons only) a season is scored when the val set has >= this many dust AND no-dust days
 select_metric: auc            # best.pt by (whole val set): brier_skill (vs the training-period dust frequency of that day of year) | auc | auc_mean (mean over seasons) | loss
+resume: true                   # after a preemption / requeue the job continues from outputs/<run>/last.pt (saved every epoch) instead of starting over
