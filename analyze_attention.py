@@ -61,6 +61,8 @@ def main():
                              "columns when the model has several outputs). A bare name is created inside --out_dir; '' turns it off.")
     parser.add_argument("--n_folds",  type=int, default=None, help="Split: number of time blocks (default: split.json next to the checkpoint, else config)")
     parser.add_argument("--val_fold", type=int, default=None, help="Split: which block is the val set")
+    parser.add_argument("--per_day", action="store_true",
+                        help="Also save route_attention_per_day.npz: each val day's [Tp] time profile per channel (to split by aerosol type)")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -198,6 +200,7 @@ def main():
     joint_hi = {}       # ch -> [Tp, Hp, Wp] running sum over HIGH-AOD samples
     joint_lo = {}       # ch -> [Tp, Hp, Wp] running sum over LOW-AOD samples
     n_seen = 0
+    per_day_temporal = {}   # ch -> list of [B, Tp] (mean over H,W, ONE ROW PER VAL DAY) -- lets you split the time profile by aerosol type
     n_hi_seen = n_lo_seen = 0
     Tp = Hp = Wp = None
 
@@ -266,6 +269,8 @@ def main():
                     joint_lo[ch] += a[g == 0].sum(axis=0)
                 spatial_sum[ch]  += a.mean(axis=1).sum(axis=0)          # mean over T, sum over batch
                 temporal_sum[ch] += a.mean(axis=(2, 3)).sum(axis=0)     # mean over H,W, sum over batch
+                if args.per_day:
+                    per_day_temporal.setdefault(ch, []).append(a.mean(axis=(2, 3)).astype(np.float32))
                 joint_sum[ch]    += a.sum(axis=0)                       # no marginalizing, sum over batch
 
             n_seen += bs
@@ -307,6 +312,13 @@ def main():
         save_dict[f"temporal__{ch}"] = (temporal_sum[ch] / n_seen).astype(np.float32)
         save_dict[f"joint__{ch}"]    = (joint_sum[ch] / n_seen).astype(np.float32)   # [Tp,Hp,Wp] -- which patch, at which time
     np.savez(npz_path, **save_dict)
+    if args.per_day:
+        pd_path = out_dir / "route_attention_per_day.npz"
+        np.savez(pd_path,
+                 dates=np.array([str(d.date()) for d in val_dates[:n_seen]]),
+                 channel_names=np.array(route_channel_names), t_step_hours=cfg["t_step_hours"],
+                 **{f"temporal_day__{ch}": np.concatenate(per_day_temporal[ch], axis=0) for ch in route_channel_names})
+        log(f"saved {pd_path}  (per-day time profile, [N, Tp] per channel)")
     log(f"saved {npz_path}  ({len(route_channel_names)} channels, averaged over {n_seen} samples; "
         f"high-AOD n={n_hi_seen}, low-AOD n={n_lo_seen})")
 
