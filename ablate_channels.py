@@ -121,6 +121,9 @@ def main():
         H_route=route_da.shape[2], W_route=route_da.shape[3], use_doy=USE_DOY,
         fusion=(ckpt.get("config") or {}).get("fusion", cfg.get("fusion", "attn")),
         concat_dim=int((ckpt.get("config") or {}).get("concat_dim", cfg.get("concat_dim", 8))),
+        dust_encoder=(ckpt.get('config') or {}).get('dust_encoder', cfg.get('dust_encoder', 'cnn')),
+        dust_patch_size=tuple((ckpt.get('config') or {}).get('dust_patch_size', cfg.get('dust_patch_size', [1, 6, 7]))),
+        T_dust=cfg['t_dust'], H_dust=dust_da.shape[2], W_dust=dust_da.shape[3],
     ).to(device)
     missing, unexpected = model.load_state_dict(ckpt["model_state"], strict=False)
     log(f"ckpt {args.checkpoint}: epoch={ckpt.get('epoch')} val_loss={ckpt.get('val_loss')}  "

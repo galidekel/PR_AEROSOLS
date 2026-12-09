@@ -510,6 +510,66 @@ def aod_metrics(pred, obs, dates, clim_raw, thr):
     return out
 
 
+# ---- dust yes/no task (cfg task: dust_class) ---------------------------------------------------------------------
+# Labels = AERONET rule (load_dust_flag): dust = AOD500 > aod_min AND AE(440-1020) < ae_max (defaults = the tree fitted on the CSJ
+# in-situ labels, aeronet_to_aerosol_type.py). The model outputs one LOGIT per day; loss = BCE. All metrics are reported PER SEASON.
+CLS = {"on": False, "pos_weight": 1.0}
+SEASON_OF_MONTH = {12: "DJF", 1: "DJF", 2: "DJF", 3: "MAM", 4: "MAM", 5: "MAM", 6: "JJA", 7: "JJA", 8: "JJA", 9: "SON", 10: "SON", 11: "SON"}
+SEASONS = ["DJF", "MAM", "JJA", "SON"]
+
+
+def _auc(score, y):
+    from scipy.stats import rankdata
+    y = np.asarray(y, bool); n1, n0 = int(y.sum()), int((~y).sum())
+    if n1 == 0 or n0 == 0:
+        return float("nan")
+    return float((rankdata(score)[y].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
+
+
+def _avg_precision(score, y):
+    y = np.asarray(y, bool)
+    if y.sum() == 0:
+        return float("nan")
+    o = np.argsort(-np.asarray(score), kind="stable"); hit = y[o]
+    prec = np.cumsum(hit) / (np.arange(len(hit)) + 1)
+    return float(prec[hit].mean())
+
+
+def season_class_weights(dates, labels):
+    """Per-day loss weight that makes dust and no-dust count equally WITHIN each season (mean weight 1)."""
+    seas = np.array([SEASON_OF_MONTH[m] for m in pd.DatetimeIndex(dates).month])
+    y = np.asarray(labels, float) > 0.5
+    w = np.ones(len(y))
+    for s_ in SEASONS:
+        m = seas == s_
+        n1, n0 = int((m & y).sum()), int((m & ~y).sum())
+        if n1 and n0:
+            w[m & y], w[m & ~y] = m.sum() / (2 * n1), m.sum() / (2 * n0)
+    return w / w.mean()
+
+
+def cls_metrics(prob, y, dates, base, min_dust=15):
+    """Dust yes/no scores overall and per season. base = training-period dust frequency for each val day (the seasonal
+    climatology); Brier skill = 1 - Brier/Brier(base). A season is only scored with >= min_dust dust AND no-dust days."""
+    prob, y = np.asarray(prob, float), np.asarray(y, float)
+    base = np.clip(np.asarray(base, float), 1e-3, 1 - 1e-3)
+    seas = np.array([SEASON_OF_MONTH[m] for m in pd.DatetimeIndex(dates).month])
+    def one(m):
+        yy, pp, bb = y[m], prob[m], base[m]
+        n1 = int(yy.sum()); ok = n1 >= min_dust and (len(yy) - n1) >= min_dust
+        b, b0 = float(np.mean((pp - yy) ** 2)), float(np.mean((bb - yy) ** 2))
+        return {"n": int(m.sum()), "n_dust": n1, "base": float(yy.mean()) if len(yy) else float("nan"),
+                "auc": _auc(pp, yy) if ok else float("nan"), "ap": _avg_precision(pp, yy) if ok else float("nan"),
+                "brier": b, "brier_skill": 1 - b / (b0 + 1e-12)}
+    out = {"all": one(np.ones(len(y), bool))}
+    out["all"]["auc"] = _auc(prob, y); out["all"]["ap"] = _avg_precision(prob, y)
+    for s_ in SEASONS:
+        out[s_] = one(seas == s_) if (seas == s_).any() else None
+    sc = [out[s_]["auc"] for s_ in SEASONS if out[s_] and not np.isnan(out[s_]["auc"])]
+    out["auc_mean"] = float(np.mean(sc)) if sc else out["all"]["auc"]
+    return out
+
+
 class PRLazyDataset(Dataset):
     """
     If memmap files exist on scratch, uses np.memmap for O(1) index access.
@@ -537,6 +597,7 @@ class PRLazyDataset(Dataset):
         self.weight_cfg = weight_cfg
         self.dust_flag  = None        # {date: bool}: AERONET "dust-like" day (see load_dust_flag) -> extra loss weight
         self.dust_extra = 0.0
+        self.sample_w   = None        # {date: weight} (season-balanced loss weights for the dust yes/no task)
         self.T_in       = T_in
         self.T_dust     = T_dust
         self.route_mean = route_mean
@@ -622,6 +683,9 @@ class PRLazyDataset(Dataset):
     def set_target_tf(self, tf, weight_cfg=None):
         self.target_tf, self.weight_cfg = tf, weight_cfg
 
+    def set_sample_weights(self, d):
+        self.sample_w = d
+
     def set_dust_weight(self, flag, extra):
         self.dust_flag, self.dust_extra = flag, float(extra)
 
@@ -657,13 +721,15 @@ class PRLazyDataset(Dataset):
         out = (x_route, x_dust, torch.as_tensor(y, dtype=torch.float32))
         if self.use_doy:
             out += (doy_feature(self.sample_dates[idx]),)
-        if self.weight_cfg is not None or self.dust_flag is not None:   # training loaders only: per-sample loss weight
+        if self.weight_cfg is not None or self.dust_flag is not None or self.sample_w is not None:   # training loaders only: per-sample loss weight
             w = 1.0
             if self.weight_cfg is not None:                              # high-AOD weighting (AOD500 > threshold)
                 thr, extra = self.weight_cfg
                 w += extra * float(np.atleast_1d(y_raw)[0] > thr)
             if self.dust_flag is not None:                               # AERONET dust-like day (AOD and Angstrom rule)
                 w += self.dust_extra * float(self.dust_flag.get(self.sample_dates[idx], False))
+            if self.sample_w is not None:
+                w *= float(self.sample_w.get(self.sample_dates[idx], 1.0))
             out += (torch.tensor(w, dtype=torch.float32),)
         return out
 
@@ -692,7 +758,15 @@ def _step(model, station, x_route, x_dust, y, device, optimizer, w=None, doy=Non
 
     y_hat = model(x_dust, x_route, station=station, return_attn=False,
                   doy=None if doy is None else doy.to(device))  # [B, 1]
-    if w is None:
+    if CLS["on"]:                                               # dust yes/no: binary cross-entropy on the logit
+        per = F.binary_cross_entropy_with_logits(y_hat.squeeze(-1), y, pos_weight=torch.tensor(CLS["pos_weight"], device=device),
+                                                 reduction="none")
+        if w is None:
+            loss = per.mean()
+        else:
+            w = w.to(device, non_blocking=True)
+            loss = (w * per).sum() / w.sum()
+    elif w is None:
         loss = F.mse_loss(y_hat.squeeze(-1), y)
     else:                                                       # weighted MSE (dust events count more)
         w = w.to(device, non_blocking=True)
@@ -889,10 +963,22 @@ def main():
     # ----------------------------------------------------------
     # AERONET targets — one daily series per station
     # ----------------------------------------------------------
-    station_targets = {
-        s["name"]: load_station_targets(s, default_agg=cfg.get("target_agg", "median"))
-        for s in STATIONS
-    }
+    TASK_CLS = cfg.get("task", "aod") == "dust_class"
+    if TASK_CLS:
+        rule = cfg.get("dust_rule") or {"aod_min": 0.1545, "ae_max": 0.4605}
+        station_targets = {}
+        for s in STATIONS:
+            fl = load_dust_flag(s, rule, default_agg=cfg.get("target_agg", "median"))
+            lab = pd.Series({t: float(v) for t, v in fl.items()}).sort_index()
+            station_targets[s["name"]] = lab
+            print(f"[targets:{s['name']}] dust yes/no (AOD500>{rule['aod_min']} & AE<{rule['ae_max']}): {len(lab)} labelled days, "
+                  f"{int(lab.sum())} dust ({lab.mean() * 100:.1f}%)")
+        CLS["on"], CLS["pos_weight"] = True, float(cfg.get("pos_weight", 1.0))
+    else:
+        station_targets = {
+            s["name"]: load_station_targets(s, default_agg=cfg.get("target_agg", "median"))
+            for s in STATIONS
+        }
 
     # ----------------------------------------------------------
     # Norm stats — compute once, cache to JSON
@@ -994,15 +1080,15 @@ def main():
     #   select_metric: loss (default, val loss in target space) | aod_mse | f1 | r2_anom   -> which val score picks best.pt
     # All defaults reproduce the earlier behaviour (raw AOD, plain MSE, best.pt by val loss).
     # ----------------------------------------------------------
-    n_out = len(cfg["stations"][0].get("target_cols") or [None])
+    n_out = 1 if TASK_CLS else len(cfg["stations"][0].get("target_cols") or [None])
     for st in cfg["stations"]:
-        assert len(st.get("target_cols") or [None]) == n_out, \
+        assert TASK_CLS or len(st.get("target_cols") or [None]) == n_out, \
             f"station {st['name']} has a different number of target_cols; all heads share out_dim={n_out}"
     cfg["out_dim"] = n_out                        # one output per target column (1 = the original single AOD500 target)
-    tf_kind    = cfg.get("target_transform", "none")
-    tf_anomaly = bool(cfg.get("target_anomaly", False))
+    tf_kind    = "none" if TASK_CLS else cfg.get("target_transform", "none")
+    tf_anomaly = False if TASK_CLS else bool(cfg.get("target_anomaly", False))
     event_thr  = float(cfg.get("event_thr", 0.3))
-    hw         = float(cfg.get("high_aod_weight", 0.0))
+    hw         = 0.0 if TASK_CLS else float(cfg.get("high_aod_weight", 0.0))
     weight_cfg = (event_thr, hw) if hw > 0 else None
     tr_dates = [primary_full.sample_dates[i] for i in train_idx]
     tr_raw   = [primary_full.samples[i][1] for i in train_idx]
@@ -1014,7 +1100,7 @@ def main():
         a_ds.set_target_tf(TargetTransform.fit(tf_kind, tf_anomaly, a_ds.sample_dates, [x[1] for x in a_ds.samples]), weight_cfg)
     print(f"[target] transform={tf_kind}  anomaly={tf_anomaly}  high_aod_weight={hw} (AOD>{event_thr})  "
           f"select_metric={cfg.get('select_metric', 'loss')}")
-    dw = cfg.get("dust_weight")      # {aod_min, ae_max, extra[, ae_pair]}: dust-like days get loss weight 1 + extra
+    dw = None if TASK_CLS else cfg.get("dust_weight")      # {aod_min, ae_max, extra[, ae_pair]}: dust-like days get loss weight 1 + extra
     if dw:
         for st in STATIONS:
             flag = load_dust_flag(st, dw, default_agg=cfg.get("target_agg", "median"))
@@ -1026,7 +1112,36 @@ def main():
                   f"(AOD500>{dw['aod_min']} & AE<{dw['ae_max']}) -> weight {1 + float(dw['extra']):g}x")
     val_dates = [primary_full.sample_dates[i] for i in val_idx]
     val_obs   = np.array([primary_full.samples[i][1] for i in val_idx])        # [N] or [N, n_out]
-    out_names = list(cfg["stations"][0].get("target_cols") or [cfg["stations"][0].get("target_col", "AOD")])
+    out_names = ["dust_logit"] if TASK_CLS else list(cfg["stations"][0].get("target_cols") or [cfg["stations"][0].get("target_col", "AOD")])
+    doy_scale = cfg.get("doy_loss_scale", "none")           # none | inv_var: all days 1/(p(1-p)) | season_pos: dust days only, n(no dust)/n(dust) of their season | pos: dust days only (1-p)/p; p = training-period dust frequency of that day of year
+    if TASK_CLS and (cfg.get("season_balance", False) or doy_scale != "none"):
+        cap = float(cfg.get("doy_scale_max", 5.0))
+        def _sw(ds, idxs=None):
+            ids = list(range(len(ds.sample_dates)) if idxs is None else idxs)
+            dts = [ds.sample_dates[i] for i in ids]; lab_ = [ds.samples[i][1] for i in ids]
+            w = season_class_weights(dts, lab_) if cfg.get("season_balance", False) else np.ones(len(ids))
+            if doy_scale == "inv_var":
+                p = np.clip(clim_raw[pd.DatetimeIndex(dts).dayofyear.values - 1], 0.02, 0.98)
+                v = 1.0 / (p * (1 - p)); v = np.clip(v / v.min(), 1.0, cap)       # relative to the most dust-uncertain day, capped
+                w = w * v
+            if doy_scale == "season_pos":                                           # dust days only: n(no dust) / n(dust) of their season (training counts)
+                seas_ = np.array([SEASON_OF_MONTH[m] for m in pd.DatetimeIndex(dts).month]); y_ = np.asarray(lab_, float) > 0.5
+                f_ = np.ones(len(ids))
+                for s_ in SEASONS:
+                    m_ = seas_ == s_; n1, n0 = int((m_ & y_).sum()), int((m_ & ~y_).sum())
+                    if n1 and n0:
+                        f_[m_ & y_] = float(np.clip(n0 / n1, 1.0, cap))
+                    print(f"           [{getattr(ds, 'station_name', '')}] {s_}: dust {n1} / no-dust {n0} -> dust-day weight {f_[m_ & y_][0] if (m_ & y_).any() else 1:.1f}x")
+                w = w * f_
+            if doy_scale == "pos":                                                  # dust days only: weight (1-p)/p, p = dust frequency that day of year
+                p = np.clip(clim_raw[pd.DatetimeIndex(dts).dayofyear.values - 1], 0.02, 0.98)
+                w = w * np.where(np.asarray(lab_, float) > 0.5, np.clip((1 - p) / p, 1.0, cap), 1.0)
+            w = w / w.mean()
+            ds.set_sample_weights({d: float(x) for d, x in zip(dts, w)})
+        _sw(primary_full, train_idx)
+        for ld in aux_loaders.values():
+            _sw(ld.dataset)
+        print(f"[target] loss weights: season_balance={bool(cfg.get('season_balance', False))}  doy_loss_scale={doy_scale} (cap {cap:g}x)")
     print(f"[target] outputs ({n_out}): {out_names}")
 
     # ----------------------------------------------------------
@@ -1047,6 +1162,8 @@ def main():
         W_route=route_da.shape[3],
         use_doy=bool(cfg.get("use_doy", False)),
         fusion=cfg.get("fusion", "attn"), concat_dim=int(cfg.get("concat_dim", 8)),
+        dust_encoder=cfg.get("dust_encoder", "cnn"), dust_patch_size=tuple(cfg.get("dust_patch_size", [1, 6, 7])),
+        T_dust=T_DUST, H_dust=dust_da.shape[2], W_dust=dust_da.shape[3],
     ).to(device)
     if cfg.get("use_doy", False):
         primary_full.set_use_doy(True)
@@ -1079,10 +1196,21 @@ def main():
 
         lr_now = scheduler.get_last_lr()[0]
         print(f"Epoch {epoch:3d}/{num_epochs}  "
-              f"train_MSE={train_loss:.4f}  val_MSE={val_loss:.4f}  lr={lr_now:.2e}")
+              f"train_{'BCE' if TASK_CLS else 'MSE'}={train_loss:.4f}  val_{'BCE' if TASK_CLS else 'MSE'}={val_loss:.4f}  lr={lr_now:.2e}")
 
         score = val_loss
-        if cfg.get("eval_aod", True):
+        if TASK_CLS:
+            logit = predict_aod(model, val_loader, device, PRIMARY_NAME, val_dates, tf)
+            prob = 1 / (1 + np.exp(-logit)); lab = np.asarray(val_obs, float)
+            cm = cls_metrics(prob, lab, val_dates, clim_raw[pd.DatetimeIndex(val_dates).dayofyear.values - 1], int(cfg.get("min_dust_days", 15)))
+            for k in (["all"] + SEASONS) if cfg.get("report_seasons", False) else ["all"]:      # whole val set by default
+                r_ = cm[k]
+                if r_:
+                    print(f"           {k:>3s}: n={r_['n']:4d} dust={r_['n_dust']:3d} ({r_['base'] * 100:4.1f}%)  AUC={r_['auc']:.3f}  "
+                          f"PR-AUC={r_['ap']:.3f}  Brier={r_['brier']:.4f}  skill vs season freq={r_['brier_skill']:+.3f}")
+            sel = cfg.get("select_metric", "loss")
+            score = {"loss": val_loss, "auc_mean": -cm["auc_mean"], "auc": -cm["all"]["auc"], "brier_skill": -cm["all"]["brier_skill"]}[sel]
+        elif cfg.get("eval_aod", True):
             m = aod_metrics(predict_aod(model, val_loader, device, PRIMARY_NAME, val_dates, tf),
                             val_obs, val_dates, clim_raw, event_thr)
             per = m.get("per") or [m]
@@ -1124,7 +1252,10 @@ def main():
                 "config": cfg,
                 "target_tf": tf.to_dict(),
             }, ckpt)
-            print(f"           ✓ saved best checkpoint (val_MSE={val_loss:.4f}, select={cfg.get('select_metric', 'loss')}={score:.4f})")
+            if TASK_CLS:
+                pd.DataFrame({"date": [d.date() for d in val_dates], "prob": prob, "label": lab,
+                              "season": [SEASON_OF_MONTH[m] for m in pd.DatetimeIndex(val_dates).month]}).to_csv(CHECKPOINT_DIR / "val_pred_dust.csv", index=False)
+            print(f"           ✓ saved best checkpoint (val_loss={val_loss:.4f}, select={cfg.get('select_metric', 'loss')}={score:.4f})")
 
     print(f"\nTraining complete. Best val score ({cfg.get('select_metric', 'loss')}): {best_val_loss:.4f}")
     print(f"Best checkpoint: {CHECKPOINT_DIR / 'best.pt'}")

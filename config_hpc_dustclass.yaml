@@ -1,0 +1,98 @@
+# ── Paths ────────────────────────────────────────────────────────────────────
+era5_dir:  "/home/labs/rudich/Rudich_Collaboration/PR_AEROSOLS_DATA/era5_dataset"
+cams_dir:  "/home/labs/rudich/Rudich_Collaboration/PR_AEROSOLS_DATA/cams_dataset"
+norm_stats_path: "norm_stats_fixgrid.json"
+norm_stats_route_from: "norm_stats.json"   # route (ERA5) unchanged: reuse its mean/std, recompute only the dust stats
+memmap_dir: "/home/labs/rudich/Rudich_Collaboration/PR_AEROSOLS_DATA/memmap_fixgrid"
+run_name: "run_dustclass_cv4"
+target_agg: "median"   # daily aggregation for tot_lev20-format stations: mean | median
+
+# ── AERONET stations ─────────────────────────────────────────────────────────
+# See config.yaml for the full explanation. Exactly one "primary" station!
+# (used at inference); "auxiliary" stations only enrich the shared backbone.
+# NOTE: La_Parguera / NEON_GUAN files must be copied to this data_dir on the
+# HPC before this config can be used — they currently only exist locally!!
+stations:
+  - name: "Cape_San_Juan"
+    role: "primary"
+    format: "tot_lev20"
+    path: "/home/labs/rudich/Rudich_Collaboration/PR_AEROSOLS_DATA/20040101_20251231_Cape_San_Juan.tot_lev20"
+    target_col: "AOD_500nm-AOD"
+    lat: 18.3845
+    lon: -65.6199
+    elev: 15.0
+  - name: "La_Parguera"
+    role: "auxiliary"
+    format: "daily_lev20"
+    path: "/home/labs/rudich/Rudich_Collaboration/PR_AEROSOLS_DATA/La_Parguera_all_years_lev20_daily.txt"
+    target_col: "AOD_500nm"
+    lat: 17.9705
+    lon: -67.0454
+    elev: 12.4
+  - name: "NEON_GUAN"
+    role: "auxiliary"
+    format: "daily_lev20"
+    path: "/home/labs/rudich/Rudich_Collaboration/PR_AEROSOLS_DATA/NEON_GUAN_all_years_lev20_daily.txt"
+    target_col: "AOD_500nm"
+    lat: 17.9696
+    lon: -66.8687
+    elev: 128.0
+
+# File glob patterns for monthly NetCDF files
+pattern_era5_pl: "era5_pl_*.nc"
+pattern_era5_sl: "era5_sl_*.nc"
+pattern_cams:    "cams_eac4_total_dust_aod550_3h_*.nc"
+
+# ── Spatial domains  [north, west, south, east] ───────────────────────────────
+area_route:  [35, -90, -10,  30]   # Africa → Atlantic → Caribbean (ERA5)
+area_africa: [35, -17, -10,  30]   # Africa dust source region (CAMS)
+
+# ── Temporal ─────────────────────────────────────────────────────────────────
+t_step_hours: 6      # target temporal resolution (hours)
+t_in_days:    7      # route input window length (days)
+t_dust_days:  1      # dust source snapshot length (days)
+
+# ── Data loading ──────────────────────────────────────────────────────────────
+chunk_time:       64    # dask chunk size along time axis
+norm_n_samples:   200   # timesteps sampled to estimate norm stats
+
+# ── Model ─────────────────────────────────────────────────────────────────────
+route_patch_size: [1, 20, 20]   # (temporal, lat, lon) patch size for PatchEmbed3D
+embed_dim:        256
+num_heads_space:  4
+num_heads_fusion: 4
+dropout:          0.1
+out_dim:          1             # dust yes/no: one logit (set automatically when task=dust_class)
+
+# ── Training ──────────────────────────────────────────────────────────────────
+batch_size:   16
+num_epochs:   25
+lr:           1.0e-4
+weight_decay: 1.0e-4
+val_frac:     0.15   # fraction of samples (by time) held out for validation
+
+# ── Cross-validation: 4 held-out 2-year CALENDAR windows, ~5.3 years apart (pick one with --val_fold 0..3) ──
+# Train = everything outside the window +/- embargo_days; auxiliary stations avoid the same period.
+embargo_days: 7
+val_windows:
+  - ["2007-01-01", "2008-12-31"]   # fold 0
+  - ["2012-04-01", "2014-03-31"]   # fold 1
+  - ["2017-09-01", "2019-08-31"]   # fold 2
+  - ["2023-01-01", "2024-12-31"]   # fold 3  (about the same period as the earlier run's val set)
+
+# ---- dust yes/no task ----------------------------------------------------------------------------------------------
+# Labels per day come from the AERONET rule fitted on the CSJ in-situ labels (aeronet_to_aerosol_type.py):
+#   dust = AOD500 > aod_min AND Angstrom exponent (440-1020) < ae_max ; days with a missing AOD are dropped.
+# One logit per day, BCE loss. Same rule for all three stations (auxiliary stations only add training signal).
+task: dust_class
+dust_rule: {aod_min: 0.1545, ae_max: 0.4605}
+fusion: concat                 # the concat8 variant (use "attn" for Gate 2)
+concat_dim: 8
+use_doy: true                  # seasonality is physical: let the model see the day of year (sin, cos)
+season_balance: false          # true: dust / no-dust weigh the same within each season (ranks better in rare-dust seasons, probabilities no longer calibrated)
+doy_loss_scale: season_pos          # none | season_pos: DUST days only get weight n(no dust)/n(dust) of their season (balances the occurrences) | pos: smooth day-of-year version (1-p)/p (more in winter, ~1 in summer) | inv_var: every day 1/(p(1-p)) with p = dust frequency of that day of year in the training years (rare-dust seasons count more)
+doy_scale_max: 10.0            # cap of the weight (for pos try 10)
+pos_weight: 1.0                # extra weight of dust days in the BCE
+report_seasons: false          # true: also print AUC/Brier per season every epoch (default: whole validation set only; do the season split afterwards on val_pred_dust.csv)
+min_dust_days: 15              # (report_seasons only) a season is scored when the val set has >= this many dust AND no-dust days
+select_metric: auc            # best.pt by (whole val set): brier_skill (vs the training-period dust frequency of that day of year) | auc | auc_mean (mean over seasons) | loss

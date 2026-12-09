@@ -123,8 +123,10 @@ class RouteMeteoEncoder(nn.Module):
         T_in: int = 28,
         H: int = 180,
         W: int = 480,
+        crop: bool = False,     # True: drop the remainder rows/cols so H, W need not divide the patch size (CAMS Africa grid is 61 x 63)
     ):
         super().__init__()
+        self.crop = crop
         self.channel_names = channel_names
         self.Nc = len(channel_names)
         self.embed_dim = embed_dim
@@ -170,6 +172,9 @@ class RouteMeteoEncoder(nn.Module):
     def forward(self, X, return_attn=True):
         # X: [B, T, C, H, W]
         B, T, C, H, W = X.shape
+        if self.crop:
+            X = X[..., : (H // self.py) * self.py, : (W // self.px) * self.px]
+            B, T, C, H, W = X.shape
         if C != self.Nc:
             raise ValueError(f"Expected {self.Nc} route channels, got {C}")
 
@@ -239,11 +244,20 @@ class PRAfricaDustRouteMeteoNet(nn.Module):
         use_doy: bool = False,
         fusion: str = "attn",        # "attn": PR token cross-attends over the tokens (Gate 2).  "concat": project each token
         concat_dim: int = 8,         #         to concat_dim, concatenate all, MLP head (no attention weights)
+        dust_encoder: str = "cnn",    # "cnn": one 3D-CNN token for the Africa dust.  "patch": patch the Africa CAMS dust like the ERA5 channels
+        dust_patch_size=(1, 6, 7),   #         (one token per field: total AOD, dust AOD, each attending over its space-time patches)
+        T_dust: int = 4,
+        H_dust: int = 61,
+        W_dust: int = 63,
     ):
         super().__init__()
         if fusion not in ("attn", "concat"):
             raise ValueError(f"fusion must be 'attn' or 'concat', got {fusion!r}")
         self.fusion = fusion
+        if dust_encoder not in ("cnn", "patch"):
+            raise ValueError(f"dust_encoder must be 'cnn' or 'patch', got {dust_encoder!r}")
+        self.dust_encoder_type = dust_encoder
+        self.dust_token_names = ["dust_source"] if dust_encoder == "cnn" else ["cams_total", "cams_dust"]
         self.use_doy = use_doy   # extra Gate-2 token from (sin, cos) of the day of year
 
         if not station_names:
@@ -253,11 +267,21 @@ class PRAfricaDustRouteMeteoNet(nn.Module):
         self.use_aeronet_at_t = use_aeronet_at_t
         self.aeronet_dim = aeronet_dim
 
-        self.dust_encoder = DustSourceEncoder(
-            in_channels=2,
-            embed_dim=embed_dim,
-            dropout=dropout,
-        )
+        if dust_encoder == "cnn":
+            self.dust_encoder = DustSourceEncoder(
+                in_channels=2,
+                embed_dim=embed_dim,
+                dropout=dropout,
+            )
+        else:
+            self.dust_encoder = RouteMeteoEncoder(          # same per-channel space-time attention as the ERA5 branch
+                channel_names=self.dust_token_names,         # X_dust channel order: [total AOD550, dust AOD550]
+                patch_size=tuple(dust_patch_size),
+                embed_dim=embed_dim,
+                num_heads_space=num_heads_space,
+                dropout=dropout,
+                T_in=T_dust, H=H_dust, W=W_dust, crop=True,
+            )
 
         self.route_encoder = RouteMeteoEncoder(
             channel_names=route_channel_names,
@@ -282,7 +306,7 @@ class PRAfricaDustRouteMeteoNet(nn.Module):
             )
             fused_dim = embed_dim
         else:
-            n_tok = 1 + len(route_channel_names) + (1 if use_doy else 0)     # dust + channels (+ doy)
+            n_tok = len(self.dust_token_names) + len(route_channel_names) + (1 if use_doy else 0)     # dust token(s) + channels (+ doy)
             self.tok_proj = nn.Sequential(nn.Linear(embed_dim, concat_dim), nn.LayerNorm(concat_dim))   # shared by all tokens
             fused_dim = n_tok * concat_dim                                    # identity = slot position
 
@@ -313,8 +337,11 @@ class PRAfricaDustRouteMeteoNet(nn.Module):
         B = X_dust.shape[0]
 
         # Dust source summary
-        z_dust = self.dust_encoder(X_dust)           # [B, D]
-        z_dust_tok = z_dust.unsqueeze(1)             # [B, 1, D]
+        if self.dust_encoder_type == "cnn":
+            z_dust_tok = self.dust_encoder(X_dust).unsqueeze(1)           # [B, 1, D]
+            attn_dust, meta_dust = {}, None
+        else:
+            z_dust_tok, attn_dust, meta_dust = self.dust_encoder(X_dust, return_attn=return_attn)   # [B, 2, D] + per-field attention
 
         # Route summaries + route attention maps
         S_route, attn_route, meta_route = self.route_encoder(
@@ -322,7 +349,7 @@ class PRAfricaDustRouteMeteoNet(nn.Module):
         )                                            # [B, C_r, D]
 
         # Fuse dust source with route summaries
-        S_all = torch.cat([z_dust_tok, S_route], dim=1)   # [B, 1 + C_r, D]
+        S_all = torch.cat([z_dust_tok, S_route], dim=1)   # [B, n_dust + C_r, D]
         if self.use_doy:
             if doy is None:
                 raise ValueError("use_doy=True but doy=None")
@@ -351,7 +378,9 @@ class PRAfricaDustRouteMeteoNet(nn.Module):
             meta = {
                 "route_channels": self.route_encoder.channel_names,
                 "meta_route": meta_route,
-                "fusion_token_names": ["dust_source"] + self.route_encoder.channel_names + (["doy"] if self.use_doy else []),
+                "fusion_token_names": self.dust_token_names + self.route_encoder.channel_names + (["doy"] if self.use_doy else []),
+                "dust_attn": attn_dust,       # patch mode only: {field: [B,1,Tp,Hp,Wp]} on the Africa grid (its own, coarser grid)
+                "meta_dust": meta_dust,
             }
             return y_hat, attn_route, attn_fusion, meta
 
