@@ -253,7 +253,7 @@ _AERONET_PARSERS = {
 }
 
 
-def load_station_targets(station_cfg, default_agg="median"):
+def load_station_targets(station_cfg, default_agg="median", verbose=True):
     """Dispatches to the right parser based on station_cfg['format'], prints a summary."""
     fmt = station_cfg.get("format", "tot_lev20")
     agg = station_cfg.get("target_agg", default_agg)
@@ -266,9 +266,10 @@ def load_station_targets(station_cfg, default_agg="median"):
     cols = station_cfg.get("target_cols")
     if cols:        # several outputs (e.g. AOD 500/870/1020): keep only days where ALL of them are valid
         daily = pd.concat({c: parser(station_cfg["path"], target_col=c, agg=agg) for c in cols}, axis=1, join="inner")
-        print(f"[targets:{station_cfg['name']}] {len(daily)} days with all of {list(cols)}")
-        print(f"[targets:{station_cfg['name']}] mean={daily.mean().round(4).to_dict()}  "
-              f"baseline_MSE={daily.var().round(4).to_dict()}")
+        if verbose:
+            print(f"[targets:{station_cfg['name']}] {len(daily)} days with all of {list(cols)}")
+            print(f"[targets:{station_cfg['name']}] mean={daily.mean().round(4).to_dict()}  "
+                  f"baseline_MSE={daily.var().round(4).to_dict()}")
         return daily
 
     daily = parser(station_cfg["path"], target_col=col, agg=agg)
@@ -341,7 +342,7 @@ def load_dust_flag(station_cfg, dw, default_agg="median"):
     w1, w2 = dw.get("ae_pair", [440, 1020])
     col = (lambda w: f"AOD_{w}nm-AOD") if station_cfg.get("format", "tot_lev20") == "tot_lev20" else (lambda w: f"AOD_{w}nm")
     cfg = dict(station_cfg); cfg["target_cols"] = [col(500), col(w1), col(w2)]
-    df = load_station_targets(cfg, default_agg=default_agg); df.columns = ["t500", "t1", "t2"]
+    df = load_station_targets(cfg, default_agg=default_agg, verbose=False); df.columns = ["t500", "t1", "t2"]
     ae = -np.log(df.t1 / df.t2) / np.log(w1 / w2)
     flag = (df.t500 > dw["aod_min"]) & (ae < dw["ae_max"])
     return {pd.Timestamp(t).normalize(): bool(v) for t, v in flag.items()}
@@ -784,6 +785,10 @@ def _step(model, station, x_route, x_dust, y, device, optimizer, w=None, doy=Non
     return loss.item(), len(y)
 
 
+def _loss_name():
+    return "BCE" if CLS["on"] else "MSE"      # what the printed training / validation loss is
+
+
 def run_epoch(model, loader, device, station, optimizer=None):
     """Single-station train or eval pass. Pass optimizer=None for validation."""
     is_train = optimizer is not None
@@ -799,7 +804,7 @@ def run_epoch(model, loader, device, station, optimizer=None):
             x_route, x_dust, y, doy, w_ = unpack_batch(batch, model.use_doy)
             loss_val, bs = _step(model, station, x_route, x_dust, y, device, optimizer, w_ if is_train else None, doy=doy)
             if is_train:
-                print(f"  [{station}] batch {batch_idx + 1}/{len(loader)}  MSE={loss_val:.4f}")
+                print(f"  [{station}] batch {batch_idx + 1}/{len(loader)}  {_loss_name()}={loss_val:.4f}")
             total_loss += loss_val * bs
             n += bs
 
@@ -833,12 +838,12 @@ def run_multitask_train_epoch(model, primary_name, primary_loader, aux_loaders, 
         loss_val, bs = _step(model, primary_name, x_route, x_dust, y, device, optimizer, w_, doy=doy)
         total_loss += loss_val * bs
         n += bs
-        log = f"  [{primary_name}] batch {batch_idx + 1}/{len(primary_loader)}  MSE={loss_val:.4f}"
+        log = f"  [{primary_name}] batch {batch_idx + 1}/{len(primary_loader)}  {_loss_name()}={loss_val:.4f}"
 
         for name, it in aux_iters.items():
             xr_, xd_, y_, doy_, w_a = unpack_batch(next(it), model.use_doy)
             aux_loss, _ = _step(model, name, xr_, xd_, y_, device, optimizer, w_a, doy=doy_)
-            log += f"  |  [{name}] MSE={aux_loss:.4f}"
+            log += f"  |  [{name}] {_loss_name()}={aux_loss:.4f}"
 
         print(log)
 
