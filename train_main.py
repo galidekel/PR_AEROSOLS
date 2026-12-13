@@ -571,6 +571,22 @@ def cls_metrics(prob, y, dates, base, min_dust=15):
     return out
 
 
+def save_last(path, epoch, model, optimizer, scheduler, best_score):
+    """Resume checkpoint, written after EVERY epoch. Written to a temp file and renamed, so a job killed mid-write
+    (preemption) can never leave a half-written last.pt."""
+    tmp = Path(str(path) + ".tmp")
+    torch.save({"epoch": epoch, "model_state": model.state_dict(), "optimizer_state": optimizer.state_dict(),
+                "scheduler_state": scheduler.state_dict(), "best_score": best_score}, tmp)
+    os.replace(tmp, path)
+
+
+def load_last(path, model, optimizer, scheduler, device):
+    """Restore a save_last() checkpoint. Returns (next_epoch, best_score)."""
+    st = torch.load(path, map_location=device, weights_only=False)
+    model.load_state_dict(st["model_state"]); optimizer.load_state_dict(st["optimizer_state"]); scheduler.load_state_dict(st["scheduler_state"])
+    return st["epoch"] + 1, st["best_score"]
+
+
 class PRLazyDataset(Dataset):
     """
     If memmap files exist on scratch, uses np.memmap for O(1) index access.
@@ -1191,8 +1207,13 @@ def main():
     # ----------------------------------------------------------
     best_val_loss = float("inf")
     num_epochs    = cfg["num_epochs"]
+    last_path     = CHECKPOINT_DIR / "last.pt"
+    start_epoch   = 1
+    if cfg.get("resume", False) and last_path.exists():       # a preempted / restarted job continues instead of starting over
+        start_epoch, best_val_loss = load_last(last_path, model, optimizer, scheduler, device)
+        print(f"[resume] continuing from {last_path}: next epoch {start_epoch}/{num_epochs}, best score so far {best_val_loss:.4f}")
 
-    for epoch in range(1, num_epochs + 1):
+    for epoch in range(start_epoch, num_epochs + 1):
         train_loss = run_multitask_train_epoch(
             model, PRIMARY_NAME, train_loader, aux_loaders, device, optimizer
         )
@@ -1261,6 +1282,9 @@ def main():
                 pd.DataFrame({"date": [d.date() for d in val_dates], "prob": prob, "label": lab,
                               "season": [SEASON_OF_MONTH[m] for m in pd.DatetimeIndex(val_dates).month]}).to_csv(CHECKPOINT_DIR / "val_pred_dust.csv", index=False)
             print(f"           ✓ saved best checkpoint (val_loss={val_loss:.4f}, select={cfg.get('select_metric', 'loss')}={score:.4f})")
+
+        save_last(last_path, epoch, model, optimizer, scheduler, best_val_loss)      # for resume after a preemption
+        print(f"           ✓ saved resume checkpoint (last.pt, epoch {epoch})")
 
     print(f"\nTraining complete. Best val score ({cfg.get('select_metric', 'loss')}): {best_val_loss:.4f}")
     print(f"Best checkpoint: {CHECKPOINT_DIR / 'best.pt'}")
