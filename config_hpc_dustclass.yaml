@@ -65,7 +65,7 @@ dropout:          0.1
 out_dim:          1             # dust yes/no: one logit (set automatically when task=dust_class)
 
 # ── Training ──────────────────────────────────────────────────────────────────
-batch_size:   16
+batch_size:   4
 num_epochs:   25
 lr:           1.0e-4
 weight_decay: 1.0e-4
@@ -79,6 +79,7 @@ val_windows:
   - ["2012-04-01", "2014-03-31"]   # fold 1
   - ["2017-09-01", "2019-08-31"]   # fold 2
   - ["2023-01-01", "2024-12-31"]   # fold 3  (about the same period as the earlier run's val set)
+  - ["2024-01-01", "2024-12-31"]   # fold 4  one full calendar year (all 4 seasons, ~half of fold 3's val set); train gets 2023 back
 
 # ---- dust yes/no task ----------------------------------------------------------------------------------------------
 # Labels per day come from the AERONET rule fitted on the CSJ in-situ labels (aeronet_to_aerosol_type.py):
