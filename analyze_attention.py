@@ -38,6 +38,7 @@ from train_main import (
     crop_area, build_route_dataset, build_dust_dataset,
     load_station_targets, PRLazyDataset, make_split, apply_split_override, TargetTransform, unpack_batch,
 )
+from dust_class_task import sync_cfg_from_ckpt, is_dust_task, dust_label_series, seasonal_base, sigmoid, report
 
 
 def log(msg):
@@ -76,6 +77,8 @@ def main():
     # ── Load checkpoint (mirrors infer.py) ─────────────────────────────────
     ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
     route_channel_names = ckpt["route_channel_names"]
+    sync_cfg_from_ckpt(cfg, ckpt, log)            # same network + same dust rule as in training
+    TASK_CLS = is_dust_task(cfg)                  # dust yes/no: groups = dust / no-dust days, outputs = probabilities
     inference_station = ckpt.get("inference_station", cfg["inference_station"])
     station_names = ckpt.get("station_names", [inference_station])
     log(f"ckpt epoch={ckpt['epoch']}  val_loss={ckpt['val_loss']:.6f}  "
@@ -115,7 +118,7 @@ def main():
     dust_da  = dust_da.sel(time=target_times)
     times    = route_da.time.values
 
-    targets = load_station_targets(primary_cfg, default_agg=cfg.get("target_agg", "median"))
+    targets = dust_label_series(primary_cfg, cfg) if TASK_CLS else load_station_targets(primary_cfg, default_agg=cfg.get("target_agg", "median"))
 
     route_mean, route_std, dust_mean, dust_std = load_norm_stats(cfg["norm_stats_path"])
 
@@ -178,14 +181,20 @@ def main():
     # OBSERVED target lets us ask whether attention differs (e.g. follows a route) on high-AOD
     # days. Thresholds come from the val targets only, so no extra data loading.
     val_targets = np.array([np.atleast_1d(full_dataset.samples[val_idx[k]][1])[0] for k in range(len(val_ds))])
-    thr_hi = np.quantile(val_targets, args.high_q)
-    thr_lo = np.quantile(val_targets, args.low_q)
-    group = np.full(len(val_ds), -1, dtype=int)      # 1 = high AOD, 0 = low AOD, -1 = neither
-    group[val_targets <= thr_lo] = 0
-    group[val_targets >= thr_hi] = 1
-    n_hi, n_lo = int((group == 1).sum()), int((group == 0).sum())
-    log(f"AOD groups: high (>= {thr_hi:.3f}, q={args.high_q}) n={n_hi}  |  "
-        f"low (<= {thr_lo:.3f}, q={args.low_q}) n={n_lo}")
+    if TASK_CLS:                                       # dust task: "high" = dust days (label 1), "low" = no-dust days (label 0)
+        thr_hi, thr_lo = 1.0, 0.0
+        group = (val_targets >= 0.5).astype(int)
+        n_hi, n_lo = int((group == 1).sum()), int((group == 0).sum())
+        log(f"dust groups: high = dust days n={n_hi}  |  low = no-dust days n={n_lo}")
+    else:
+        thr_hi = np.quantile(val_targets, args.high_q)
+        thr_lo = np.quantile(val_targets, args.low_q)
+        group = np.full(len(val_ds), -1, dtype=int)      # 1 = high AOD, 0 = low AOD, -1 = neither
+        group[val_targets <= thr_lo] = 0
+        group[val_targets >= thr_hi] = 1
+        n_hi, n_lo = int((group == 1).sum()), int((group == 0).sum())
+        log(f"AOD groups: high (>= {thr_hi:.3f}, q={args.high_q}) n={n_hi}  |  "
+            f"low (<= {thr_lo:.3f}, q={args.low_q}) n={n_lo}")
 
     fusion_token_names = None
     fusion_rows = []          # one row per sample: date, pred, target, <token weights...>
@@ -228,6 +237,8 @@ def main():
             _s0 = batch_idx * cfg["batch_size"]
             if not tf.identity:                                  # report predictions in AOD units (targets are raw AOD)
                 preds = tf.inverse(val_dates[_s0 : _s0 + bs], preds)
+            if TASK_CLS:
+                preds = sigmoid(preds)                           # logit -> dust probability (saved as "pred"; "target" = 0/1 label)
             if preds.ndim > 1:                                   # several outputs: the first one
                 extra_p.append(preds); extra_t.append(tgts)
                 preds, tgts = preds[:, 0], tgts[:, 0]
@@ -334,6 +345,13 @@ def main():
             for k, nm in enumerate(names):
                 idf[f"pred_{nm}"], idf[f"target_{nm}"] = EP[:len(idf), k], ET[:len(idf), k]
         idf.to_csv(icsv, index=False)
+        if TASK_CLS:
+            idf_dates = pd.to_datetime(idf["date"])
+            base = seasonal_base(full_dataset, train_idx, idf_dates)
+            report(idf.pred.values, idf.target.values, idf_dates, base, int(cfg.get("min_dust_days", 15)), log)
+            log(f"saved {icsv}  ({len(idf)} rows; pred = dust probability, target = 0/1 label)")
+            log("done")
+            return
         mse = float(np.mean((idf.pred - idf.target) ** 2))
         log(f"saved {icsv}  ({len(idf)} rows)   MSE={mse:.4f}  R²={1 - mse / (float(np.var(idf.target)) + 1e-9):.4f}   "
             f"(same format as infer.py, so infer.py is no longer needed for this checkpoint)")

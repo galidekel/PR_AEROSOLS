@@ -21,6 +21,7 @@ from train_main import (
     load_station_targets, PRLazyDataset, make_split, apply_split_override, TargetTransform, unpack_batch,
 )
 from pathlib import Path
+from dust_class_task import sync_cfg_from_ckpt, is_dust_task, dust_label_series, seasonal_base, sigmoid, report, season_of
 
 
 def log(msg):
@@ -47,6 +48,8 @@ def main():
     # ── Load checkpoint ────────────────────────────────────────────────────────
     ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
     route_channel_names = ckpt["route_channel_names"]
+    sync_cfg_from_ckpt(cfg, ckpt, log)            # same network + same dust rule as in training
+    TASK_CLS = is_dust_task(cfg)
     inference_station = ckpt.get("inference_station", cfg["inference_station"])
     station_names = ckpt.get("station_names", [inference_station])
     log(f"ckpt epoch={ckpt['epoch']}  val_loss={ckpt['val_loss']:.6f}  "
@@ -89,7 +92,11 @@ def main():
     dust_da  = dust_da.sel(time=target_times)
     times    = route_da.time.values
 
-    targets = load_station_targets(primary_cfg, default_agg=cfg.get("target_agg", "median"))
+    if TASK_CLS:
+        log("task = dust_class: logit -> probability, labels from the AERONET dust rule (as in train_main.py)")
+        targets = dust_label_series(primary_cfg, cfg)
+    else:
+        targets = load_station_targets(primary_cfg, default_agg=cfg.get("target_agg", "median"))
 
     route_mean, route_std, dust_mean, dust_std = load_norm_stats(cfg["norm_stats_path"])
 
@@ -188,7 +195,7 @@ def main():
             start = batch_idx * cfg["batch_size"]
             all_dates.extend(val_dates[start : start + len(preds)])
 
-            mse = float(((preds - tgts) ** 2).mean())
+            mse = float((((sigmoid(preds) if TASK_CLS else preds) - tgts) ** 2).mean())      # dust task: Brier of this batch
             print(f"{batch_idx+1:>5}  "
                   f"{preds.min():>9.4f} {preds.max():>9.4f} {preds.mean():>10.4f} "
                   f"{tgts.min():>8.4f} {tgts.max():>8.4f} {tgts.mean():>9.4f}  "
@@ -201,6 +208,19 @@ def main():
     all_targets = np.concatenate(all_targets)
     all_cams_total = np.concatenate(all_cams_total)
     all_cams_dust  = np.concatenate(all_cams_dust)
+    if TASK_CLS:
+        # ── Dust yes/no: same scores as the per-epoch validation in train_main.py, plus every season ──────────
+        prob = sigmoid(all_preds)
+        base = seasonal_base(full_dataset, train_idx, all_dates)
+        log(f"inference done — {len(prob)} samples, {int(all_targets.sum())} dust days")
+        report(prob, all_targets, all_dates, base, int(cfg.get("min_dust_days", 15)), log)
+        out_path = Path(args.out)
+        pd.DataFrame({"date": [d.date() for d in all_dates], "logit": all_preds, "prob": prob, "label": all_targets,
+                      "season": season_of(all_dates), "season_base_rate": base,
+                      "cams_total_aod": all_cams_total, "cams_dust_aod": all_cams_dust}).to_csv(out_path, index=False)
+        log(f"saved {out_path}  ({len(prob)} rows)")
+        return
+
     overall_mse  = float(((all_preds - all_targets) ** 2).mean())
     baseline_mse = float(((all_targets - all_targets.mean()) ** 2).mean())
     r2 = 1.0 - overall_mse / (baseline_mse + 1e-9)

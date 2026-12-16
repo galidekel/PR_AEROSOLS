@@ -42,6 +42,8 @@ from train_main import (
     crop_area, build_route_dataset, build_dust_dataset,
     load_station_targets, PRLazyDataset, make_split, apply_split_override, TargetTransform, unpack_batch,
 )
+from dust_class_task import (sync_cfg_from_ckpt, is_dust_task, dust_label_series, seasonal_base, sigmoid, season_of,
+                       _auc, SEASONS)
 
 DEFAULT_SPECS = ["pv_700", "pv_900", "pv_850", "pv_*", "t_700", "t_850", "t_500", "z_500", "dust", "doy"]
 
@@ -80,6 +82,8 @@ def main():
     # ── Checkpoint + data pipeline: identical to analyze_attention.py ─────────
     ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
     route_channel_names = list(ckpt["route_channel_names"])
+    sync_cfg_from_ckpt(cfg, ckpt, log)            # same network + same dust rule as in training
+    TASK_CLS = is_dust_task(cfg)                  # dust yes/no: score = AUC / Brier of the dust probability
     inference_station = ckpt.get("inference_station", cfg["inference_station"])
     station_names = ckpt.get("station_names", [inference_station])
     primary_cfg = next(s for s in cfg["stations"] if s["name"] == inference_station)
@@ -101,7 +105,7 @@ def main():
     route_da, dust_da = route_da.sel(time=target_times), dust_da.sel(time=target_times)
     times = route_da.time.values
 
-    targets = load_station_targets(primary_cfg, default_agg=cfg.get("target_agg", "median"))
+    targets = dust_label_series(primary_cfg, cfg) if TASK_CLS else load_station_targets(primary_cfg, default_agg=cfg.get("target_agg", "median"))
     route_mean, route_std, dust_mean, dust_std = load_norm_stats(cfg["norm_stats_path"])
     full = PRLazyDataset(route_da, dust_da, targets, times, cfg["t_in"], cfg["t_dust"],
                          route_mean, route_std, dust_mean, dust_std,
@@ -204,7 +208,11 @@ def main():
     def predict(xd, xr, dy=None):
         p = model(xd, xr, station=inference_station, return_attn=False, doy=dy).squeeze(-1).cpu().numpy()
         p = p if tf.identity else tf.inverse([vdates[i] for i in cur["ids"]], p)   # always compare in AOD units
-        return p[:, 0] if p.ndim > 1 else p                                         # several outputs: the first one
+        p = p[:, 0] if p.ndim > 1 else p                                            # several outputs: the first one
+        return sigmoid(p) if TASK_CLS else p                                        # dust task: logit -> probability
+
+    # what is stored per day: the dust probability (dust task) or the squared error (AOD task)
+    sc = (lambda p, yy: p) if TASK_CLS else (lambda p, yy: (p - yy) ** 2)
 
     for start in range(0, n_val, B):
         ids = list(range(start, min(start + B, n_val)))
@@ -213,7 +221,7 @@ def main():
         xd = torch.stack([val_ds[i][1] for i in ids]).to(device)
         dy = torch.stack([val_ds[i][3] for i in ids]).to(device) if USE_DOY else None
         y = y_all[ids]
-        se_base[ids] = (predict(xd, xr, dy) - y) ** 2
+        se_base[ids] = sc(predict(xd, xr, dy), y)
 
         for r in range(n_rep):
             if use_donor:
@@ -231,8 +239,67 @@ def main():
                     xr_m = xr.clone()                           # [B, T_in, C_r, H, W]
                     xr_m[:, :, v] = dr[:, :, v] if use_donor else 0.0
                     pred = predict(xd, xr_m, dy)
-                se_abl[k][r, ids] = (pred - y) ** 2
+                se_abl[k][r, ids] = sc(pred, y)
         log(f"batch {start // B + 1}/{int(np.ceil(n_val / B))}")
+
+    # ── Dust yes/no: how much do AUC and Brier DROP when an input is removed? ───────────────────────────
+    if TASK_CLS:
+        y, p0 = y_all, se_base                                    # se_* hold probabilities here
+        base = seasonal_base(full, train_idx, vdates)
+        seas, min_d = season_of(vdates), int(cfg.get("min_dust_days", 15))
+        brier = lambda p: float(np.mean((p - y) ** 2))
+        auc0, br0, br_clim = _auc(p0, y), brier(p0), float(np.mean((base - y) ** 2))
+        log(f"val intact: AUC={auc0:.4f}  Brier={br0:.4f}   season-frequency baseline Brier={br_clim:.4f}  "
+            f"skill={1 - br0 / br_clim:+.3f}   ({int(y.sum())} dust of {n_val} days)")
+        boot_rng = np.random.default_rng(args.seed + 1)
+        bi = boot_rng.integers(0, n_val, size=(args.n_boot, n_val))
+        auc0_b = np.array([_auc(p0[b], y[b]) for b in bi])
+        def ok(m):
+            return int(y[m].sum()) >= min_d and int((1 - y[m]).sum()) >= min_d
+        rows = []
+        for k in specs:
+            pk = se_abl[k]                                        # [n_rep, n_val]
+            aucs = np.array([_auc(pk[r], y) for r in range(n_rep)])
+            auc_b = np.array([[_auc(pk[r][b], y[b]) for r in range(n_rep)] for b in bi]).mean(axis=1)
+            dA_b = auc0_b - auc_b
+            dB_i = ((pk - y) ** 2).mean(axis=0) - (p0 - y) ** 2   # paired per-day Brier increase
+            dB_b = dB_i[bi].mean(axis=1)
+            row = {"ablation": k, "auc": aucs.mean(), "dAUC": auc0 - aucs.mean(),
+                   "dAUC_lo": np.nanpercentile(dA_b, 2.5), "dAUC_hi": np.nanpercentile(dA_b, 97.5),
+                   "brier": br0 + dB_i.mean(), "dBrier": dB_i.mean(),
+                   "dBrier_lo": np.percentile(dB_b, 2.5), "dBrier_hi": np.percentile(dB_b, 97.5)}
+            for s_ in SEASONS:                                    # per-season drop (only seasons with enough dust AND no-dust days)
+                m = seas == s_
+                row[f"dAUC_{s_}"] = (_auc(p0[m], y[m]) - np.mean([_auc(pk[r][m], y[m]) for r in range(n_rep)])) if m.any() and ok(m) else np.nan
+            rows.append(row)
+        res = pd.DataFrame(rows).sort_values("dAUC", ascending=False)
+        res.to_csv(out_dir / "ablation.csv", index=False)
+        pdy = pd.DataFrame({"date": pd.to_datetime(vdates).normalize(), "label": y, "season": seas, "prob_intact": p0})
+        for k in specs:
+            pdy[f"prob_{k}"] = se_abl[k].mean(axis=0)
+        pdy.to_csv(out_dir / "per_day.csv", index=False)
+        log("\n" + res.to_string(index=False, float_format=lambda x: f"{x:.4f}"))
+        with open(out_dir / "ablation_summary.txt", "w") as f:
+            f.write(f"mode={args.mode} repeats={n_rep} val_days={n_val} dust_days={int(y.sum())}\n"
+                    f"intact: AUC={auc0:.4f} Brier={br0:.4f}   season-frequency baseline Brier={br_clim:.4f}\n\n"
+                    + res.to_string(index=False, float_format=lambda x: f"{x:.4f}"))
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        r = res.iloc[::-1]
+        fig, axs = plt.subplots(1, 2, figsize=(14, 0.45 * len(r) + 2.4), sharey=True)
+        for ax, col, lab in ((axs[0], "dAUC", "AUC drop"), (axs[1], "dBrier", "Brier increase")):
+            ax.barh(r["ablation"], r[col], color="#2a78d6",
+                    xerr=[r[col] - r[f"{col}_lo"], r[f"{col}_hi"] - r[col]], capsize=3, error_kw={"ecolor": "#52514e", "elinewidth": 1.0})
+            ax.axvline(0, color="#0b0b0b", linewidth=1); ax.grid(axis="x", alpha=0.3)
+            ax.set_xlabel(f"{lab} when the input is removed (95% bootstrap CI over days)")
+        axs[1].axvline(br_clim - br0, color="#eb6834", linestyle="--", linewidth=1.5, label="gap: season-frequency Brier - model Brier")
+        axs[1].legend(frameon=False, loc="lower right")
+        fig.suptitle(f"Dust yes/no channel ablation ({args.mode}); intact AUC={auc0:.3f}, Brier={br0:.3f}  ({int(y.sum())} dust / {n_val} days)")
+        fig.tight_layout()
+        fig.savefig(out_dir / "ablation.png", dpi=170)
+        log(f"saved {out_dir}/ablation.csv, per_day.csv, ablation_summary.txt, ablation.png")
+        return
 
     # ── Statistics ──────────────────────────────────────────────────────────
     train_mean = float(np.mean([np.atleast_1d(full.samples[i][1])[0] for i in train_idx]))
