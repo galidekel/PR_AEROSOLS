@@ -26,6 +26,8 @@ LABEL_KEYS = ["task", "dust_rule", "target_agg", "min_dust_days"]
 def sync_cfg_from_ckpt(cfg, ckpt, log=print):
     """Overwrite architecture + label settings in cfg with the checkpoint's own. Returns the changed keys."""
     cc = ckpt.get("config") or {}
+    cfg["norm_eps"] = float(cc.get("norm_eps", 1e-6))     # input scaling of the training run (older checkpoints: 1e-6)
+    log(f"input z-score uses std + {cfg['norm_eps']:g} (as this checkpoint was trained)")
     changed = {}
     for k in NET_KEYS + LABEL_KEYS:
         if k in cc and cc[k] != cfg.get(k):

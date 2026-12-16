@@ -29,6 +29,11 @@ def load_config(path="config.yaml"):
     cfg["t_dust"]        = cfg["t_dust_days"] * steps_per_day
     cfg["steps_per_day"] = steps_per_day
 
+    # Added to the std in the z-score (x - mean) / (std + norm_eps). It must be far below the smallest std:
+    # PV's is ~2.5e-7, so the old 1e-6 shrank the PV inputs to 20-40%. Checkpoints trained before this key
+    # existed used 1e-6 and keep it (see dust_class_task.sync_cfg_from_ckpt).
+    cfg["norm_eps"] = float(cfg.get("norm_eps", 1e-12))
+
     # Coerce types
     cfg["route_patch_size"] = tuple(cfg["route_patch_size"])
     cfg["area_route"]       = list(cfg["area_route"])
@@ -607,7 +612,9 @@ class PRLazyDataset(Dataset):
         exclude_range=None,     # (lo, hi) pd.Timestamps: drop target dates lo <= d <= hi (cross-validation folds)
         target_tf=None,         # TargetTransform (set later via set_target_tf, after the split is known)
         weight_cfg=None,        # (threshold, extra_weight): training samples with raw AOD > threshold count 1 + extra_weight
+        norm_eps=1e-12,         # added to the std in the z-score; must be far below the smallest channel std (PV ~2.5e-7)
     ):
+        self.norm_eps   = float(norm_eps)
         self.station_name = station_name
         self.target_tf  = target_tf
         self.use_doy    = False   # set via set_use_doy(): item gets a 4th element (sin, cos) of the target day's day-of-year
@@ -731,9 +738,9 @@ class PRLazyDataset(Dataset):
         x_dust  = torch.nan_to_num(x_dust,  nan=0.0)
 
         if self.route_mean is not None:
-            x_route = (x_route - self.route_mean) / (self.route_std + 1e-6)
+            x_route = (x_route - self.route_mean) / (self.route_std + self.norm_eps)
         if self.dust_mean is not None:
-            x_dust = (x_dust - self.dust_mean) / (self.dust_std + 1e-6)
+            x_dust = (x_dust - self.dust_mean) / (self.dust_std + self.norm_eps)
 
         out = (x_route, x_dust, torch.as_tensor(y, dtype=torch.float32))
         if self.use_doy:
@@ -1053,10 +1060,17 @@ def main():
         else:
             print(f"[dataset] memmap not found in {memmap_dir}, falling back to xarray")
 
+    # A resumed run must keep the input scaling it started with
+    if cfg.get("resume", False) and (CHECKPOINT_DIR / "last.pt").exists() and (CHECKPOINT_DIR / "best.pt").exists():
+        _old = torch.load(CHECKPOINT_DIR / "best.pt", map_location="cpu", weights_only=False)
+        cfg["norm_eps"] = float((_old.get("config") or {}).get("norm_eps", 1e-6))
+        del _old
+    print(f"[norm] z-score = (x - mean) / (std + {cfg['norm_eps']:g})")
+
     primary_full = PRLazyDataset(
         route_da, dust_da, station_targets[PRIMARY_NAME], times, T_IN, T_DUST,
         route_mean, route_std, dust_mean, dust_std,
-        route_src=route_src, dust_src=dust_src, station_name=PRIMARY_NAME,
+        route_src=route_src, dust_src=dust_src, station_name=PRIMARY_NAME, norm_eps=cfg["norm_eps"],
     )
 
     train_idx, val_idx, split_info = make_split(primary_full.sample_dates, cfg)
@@ -1088,7 +1102,7 @@ def main():
         aux_ds = PRLazyDataset(
             route_da, dust_da, station_targets[s["name"]], times, T_IN, T_DUST,
             route_mean, route_std, dust_mean, dust_std,
-            route_src=route_src, dust_src=dust_src, station_name=s["name"], **aux_split_kwargs,
+            route_src=route_src, dust_src=dust_src, station_name=s["name"], norm_eps=cfg["norm_eps"], **aux_split_kwargs,
         )
         aux_loaders[s["name"]] = DataLoader(aux_ds, batch_size=cfg["batch_size"], shuffle=True,
                                             num_workers=0, pin_memory=device.type == "cuda")
@@ -1185,6 +1199,7 @@ def main():
         fusion=cfg.get("fusion", "attn"), concat_dim=int(cfg.get("concat_dim", 8)),
         dust_encoder=cfg.get("dust_encoder", "cnn"), dust_patch_size=tuple(cfg.get("dust_patch_size", [1, 6, 7])),
         T_dust=T_DUST, H_dust=dust_da.shape[2], W_dust=dust_da.shape[3],
+        pos_init_std=float(cfg.get("pos_init_std", 0.02)),
     ).to(device)
     if cfg.get("use_doy", False):
         primary_full.set_use_doy(True)

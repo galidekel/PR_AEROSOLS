@@ -124,6 +124,7 @@ class RouteMeteoEncoder(nn.Module):
         H: int = 180,
         W: int = 480,
         crop: bool = False,     # True: drop the remainder rows/cols so H, W need not divide the patch size (CAMS Africa grid is 61 x 63)
+        pos_init_std: float = 0.02,   # initial std of the time / lat / lon position embeddings
     ):
         super().__init__()
         self.crop = crop
@@ -154,6 +155,10 @@ class RouteMeteoEncoder(nn.Module):
         self.time_embed    = nn.Embedding(Tp, embed_dim)
         self.lat_embed     = nn.Embedding(Hp, embed_dim)
         self.lon_embed     = nn.Embedding(Wp, embed_dim)
+        # nn.Embedding starts at std 1: the three summed labels (std ~1.7) drowned the patch content (std ~0.6), so the
+        # attention picked the same places whatever the weather. Start small (as in ViT) and let training raise it.
+        for emb in (self.time_embed, self.lat_embed, self.lon_embed):
+            nn.init.normal_(emb.weight, std=pos_init_std)
 
         # Pre-compute flat position indices — registered as buffer (no grad, moves with device)
         t_idx = torch.arange(Tp).repeat_interleave(Hp * Wp)
@@ -249,6 +254,7 @@ class PRAfricaDustRouteMeteoNet(nn.Module):
         T_dust: int = 4,
         H_dust: int = 61,
         W_dust: int = 63,
+        pos_init_std: float = 0.02,  # initial std of the position embeddings (matters only when training from scratch)
     ):
         super().__init__()
         if fusion not in ("attn", "concat"):
@@ -280,7 +286,7 @@ class PRAfricaDustRouteMeteoNet(nn.Module):
                 embed_dim=embed_dim,
                 num_heads_space=num_heads_space,
                 dropout=dropout,
-                T_in=T_dust, H=H_dust, W=W_dust, crop=True,
+                T_in=T_dust, H=H_dust, W=W_dust, crop=True, pos_init_std=pos_init_std,
             )
 
         self.route_encoder = RouteMeteoEncoder(
@@ -292,6 +298,7 @@ class PRAfricaDustRouteMeteoNet(nn.Module):
             T_in=T_in,
             H=H_route,
             W=W_route,
+            pos_init_std=pos_init_std,
         )
 
         self.pr_token = nn.Parameter(torch.randn(1, embed_dim) * 0.02)

@@ -80,6 +80,8 @@ val_windows:
   - ["2017-09-01", "2019-08-31"]   # fold 2
   - ["2023-01-01", "2024-12-31"]   # fold 3  (about the same period as the earlier run's val set)
   - ["2024-01-01", "2024-12-31"]   # fold 4  one full calendar year (all 4 seasons, ~half of fold 3's val set); train gets 2023 back
+  - ["2015-01-01", "2015-12-31"]   # fold 5  early, season-balanced year (216 days, DJF/MAM/JJA/SON 48/54/59/55, 57 dust)
+  - ["2021-01-01", "2021-12-31"]   # fold 6  late, season-balanced year (206 days, DJF/MAM/JJA/SON 52/64/42/48, 35 dust)
 
 # ---- dust yes/no task ----------------------------------------------------------------------------------------------
 # Labels per day come from the AERONET rule fitted on the CSJ in-situ labels (aeronet_to_aerosol_type.py):
