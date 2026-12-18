@@ -1149,7 +1149,8 @@ def main():
     val_obs   = np.array([primary_full.samples[i][1] for i in val_idx])        # [N] or [N, n_out]
     out_names = ["dust_logit"] if TASK_CLS else list(cfg["stations"][0].get("target_cols") or [cfg["stations"][0].get("target_col", "AOD")])
     doy_scale = cfg.get("doy_loss_scale", "none")           # none | inv_var: all days 1/(p(1-p)) | season_pos: dust days only, n(no dust)/n(dust) of their season | pos: dust days only (1-p)/p; p = training-period dust frequency of that day of year
-    if TASK_CLS and (cfg.get("season_balance", False) or doy_scale != "none"):
+    summer_w = float(cfg.get("summer_nodust_weight", 1.0))   # extra loss weight of JJA days WITHOUT dust (1 = off): makes "summer = dust" costly
+    if TASK_CLS and (cfg.get("season_balance", False) or doy_scale != "none" or summer_w != 1.0):
         cap = float(cfg.get("doy_scale_max", 5.0))
         def _sw(ds, idxs=None):
             ids = list(range(len(ds.sample_dates)) if idxs is None else idxs)
@@ -1171,12 +1172,15 @@ def main():
             if doy_scale == "pos":                                                  # dust days only: weight (1-p)/p, p = dust frequency that day of year
                 p = np.clip(clim_raw[pd.DatetimeIndex(dts).dayofyear.values - 1], 0.02, 0.98)
                 w = w * np.where(np.asarray(lab_, float) > 0.5, np.clip((1 - p) / p, 1.0, cap), 1.0)
+            if summer_w != 1.0:                                                     # JJA days without dust count summer_w times more
+                jja_ = np.array([SEASON_OF_MONTH[m] for m in pd.DatetimeIndex(dts).month]) == "JJA"
+                w = w * np.where(jja_ & ~(np.asarray(lab_, float) > 0.5), summer_w, 1.0)
             w = w / w.mean()
             ds.set_sample_weights({d: float(x) for d, x in zip(dts, w)})
         _sw(primary_full, train_idx)
         for ld in aux_loaders.values():
             _sw(ld.dataset)
-        print(f"[target] loss weights: season_balance={bool(cfg.get('season_balance', False))}  doy_loss_scale={doy_scale} (cap {cap:g}x)")
+        print(f"[target] loss weights: season_balance={bool(cfg.get('season_balance', False))}  doy_loss_scale={doy_scale} (cap {cap:g}x)  summer_nodust_weight={summer_w:g}")
     print(f"[target] outputs ({n_out}): {out_names}")
 
     # ----------------------------------------------------------
