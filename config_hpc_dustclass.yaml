@@ -91,15 +91,15 @@ task: dust_class
 dust_rule: {aod_min: 0.1545, ae_max: 0.4605}
 fusion: concat                 # the concat8 variant (use "attn" for Gate 2)
 concat_dim: 8
-summer_nodust_weight: 1.0       # extra loss weight of JJA days WITHOUT dust (1 = off); e.g. 2 makes "summer = dust" costly
+summer_nodust_weight: 2.0       # extra loss weight of JJA days WITHOUT dust (1 = off); e.g. 2 makes "summer = dust" costly
 summer_dust_weight: 1.0         # extra loss weight of JJA days WITH dust (1 = off), on top of doy_loss_scale; only the ratio to summer_nodust_weight changes the summer balance
-offseason_dust_weight: 1.0       # extra loss weight of dust days in DJF/MAM/SON (1 = off), on top of doy_loss_scale; use doy_loss_scale=none to set it by hand
-use_doy: true                 # seasonality is physical: let the model see the day of year (sin, cos)
+offseason_dust_weight: 3.0       # extra loss weight of dust days in DJF/MAM/SON (1 = off), on top of doy_loss_scale; use doy_loss_scale=none to set it by hand
+use_doy: false                # true: the model also sees the day of year (sin, cos)
 season_balance: false          # true: dust / no-dust weigh the same within each season (ranks better in rare-dust seasons, probabilities no longer calibrated)
-doy_loss_scale: season_pos          # none | season_pos: DUST days only get weight n(no dust)/n(dust) of their season (balances the occurrences) | pos: smooth day-of-year version (1-p)/p (more in winter, ~1 in summer) | inv_var: every day 1/(p(1-p)) with p = dust frequency of that day of year in the training years (rare-dust seasons count more)
+doy_loss_scale: none                # none | season_pos: DUST days only get weight n(no dust)/n(dust) of their season (balances the occurrences) | pos: smooth day-of-year version (1-p)/p (more in winter, ~1 in summer) | inv_var: every day 1/(p(1-p)) with p = dust frequency of that day of year in the training years (rare-dust seasons count more)
 doy_scale_max: 10.0            # cap of the weight (for pos try 10)
 pos_weight: 1.0                # extra weight of dust days in the BCE
 report_seasons: false          # true: also print AUC/Brier per season every epoch (default: whole validation set only; do the season split afterwards on val_pred_dust.csv)
 min_dust_days: 15              # (report_seasons only) a season is scored when the val set has >= this many dust AND no-dust days
-select_metric: auc            # best.pt by (whole val set): brier_skill (vs the training-period dust frequency of that day of year) | auc | auc_mean (mean over seasons) | loss
+select_metric: auc_summer_split   # best.pt by (whole val set): auc_summer_split ((AUC summer + AUC other months) / 2) | auc_within (AUC from same-season dust/no-dust pairs only; seasonal cycle cannot help) | brier_skill (vs the training-period dust frequency of that day of year) | auc | auc_mean (mean over seasons) | loss
 resume: true                   # after a preemption / requeue the job continues from outputs/<run>/last.pt (saved every epoch) instead of starting over

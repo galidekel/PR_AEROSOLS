@@ -573,6 +573,17 @@ def cls_metrics(prob, y, dates, base, min_dust=15):
         out[s_] = one(seas == s_) if (seas == s_).any() else None
     sc = [out[s_]["auc"] for s_ in SEASONS if out[s_] and not np.isnan(out[s_]["auc"])]
     out["auc_mean"] = float(np.mean(sc)) if sc else out["all"]["auc"]
+    # within-season AUC: only dust/no-dust PAIRS from the same season are compared (pairs summed over seasons), so the seasonal
+    # cycle cannot help; no minimum number of days, a season counts in proportion to its number of pairs. Chance = 0.5.
+    num = den = 0.0
+    for s_ in SEASONS:
+        m = seas == s_; n1 = int(y[m].sum()); n0 = int(m.sum()) - n1
+        if n1 and n0:
+            num += _auc(prob[m], y[m]) * n1 * n0; den += n1 * n0
+    out["auc_within"] = num / den if den else float("nan")
+    # (AUC of JJA + AUC of all other months) / 2: summer counts as much as the rest of the year
+    jja = seas == "JJA"
+    out["auc_summer_split"] = float((_auc(prob[jja], y[jja]) + _auc(prob[~jja], y[~jja])) / 2)
     return out
 
 
@@ -1255,9 +1266,11 @@ def main():
                 r_ = cm[k]
                 if r_:
                     print(f"           {k:>3s}: n={r_['n']:4d} dust={r_['n_dust']:3d} ({r_['base'] * 100:4.1f}%)  AUC={r_['auc']:.3f}  "
-                          f"PR-AUC={r_['ap']:.3f}  Brier={r_['brier']:.4f}  skill vs season freq={r_['brier_skill']:+.3f}")
+                          f"PR-AUC={r_['ap']:.3f}  Brier={r_['brier']:.4f}  skill vs season freq={r_['brier_skill']:+.3f}"
+                          + (f"  within-season AUC={cm['auc_within']:.3f}" if k == "all" else ""))
+            print(f"           summer-split AUC={cm['auc_summer_split']:.3f}")
             sel = cfg.get("select_metric", "loss")
-            score = {"loss": val_loss, "auc_mean": -cm["auc_mean"], "auc": -cm["all"]["auc"], "brier_skill": -cm["all"]["brier_skill"]}[sel]
+            score = {"loss": val_loss, "auc_mean": -cm["auc_mean"], "auc_within": -cm["auc_within"], "auc_summer_split": -cm["auc_summer_split"], "auc": -cm["all"]["auc"], "brier_skill": -cm["all"]["brier_skill"]}[sel]
         elif cfg.get("eval_aod", True):
             m = aod_metrics(predict_aod(model, val_loader, device, PRIMARY_NAME, val_dates, tf),
                             val_obs, val_dates, clim_raw, event_thr)
