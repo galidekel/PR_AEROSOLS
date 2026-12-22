@@ -255,7 +255,8 @@ class PRAfricaDustRouteMeteoNet(nn.Module):
         H_dust: int = 61,
         W_dust: int = 63,
         pos_init_std: float = 0.02,  # initial std of the position embeddings (matters only when training from scratch)
-    ):
+        mix_layers: int = 0,         # token mixing: this many self-attention layers over [dust, meteo channels (, doy)] tokens before fusion,
+    ):                               #   so the dust source and the meteo fields can look at each other (0 = off, as before)
         super().__init__()
         if fusion not in ("attn", "concat"):
             raise ValueError(f"fusion must be 'attn' or 'concat', got {fusion!r}")
@@ -302,6 +303,7 @@ class PRAfricaDustRouteMeteoNet(nn.Module):
         )
 
         self.pr_token = nn.Parameter(torch.randn(1, embed_dim) * 0.02)
+        self.mixers = nn.ModuleList([CrossAttentionGate(embed_dim, num_heads=num_heads_fusion, dropout=dropout) for _ in range(int(mix_layers))])
         if use_doy:
             self.doy_proj = nn.Sequential(nn.Linear(2, embed_dim), nn.LayerNorm(embed_dim))
 
@@ -361,6 +363,9 @@ class PRAfricaDustRouteMeteoNet(nn.Module):
             if doy is None:
                 raise ValueError("use_doy=True but doy=None")
             S_all = torch.cat([S_all, self.doy_proj(doy.to(S_all.dtype)).unsqueeze(1)], dim=1)   # [B, 2 + C_r, D]
+
+        for mixer in self.mixers:                          # dust <-> meteo token interaction (self-attention over all tokens)
+            S_all, _ = mixer(S_all, S_all, need_weights=False)
 
         if self.fusion == "attn":
             pr = self.pr_token.view(1, 1, -1).expand(B, 1, -1)

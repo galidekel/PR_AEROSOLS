@@ -128,6 +128,7 @@ def main():
         dust_encoder=(ckpt.get('config') or {}).get('dust_encoder', cfg.get('dust_encoder', 'cnn')),
         dust_patch_size=tuple((ckpt.get('config') or {}).get('dust_patch_size', cfg.get('dust_patch_size', [1, 6, 7]))),
         T_dust=cfg['t_dust'], H_dust=dust_da.shape[2], W_dust=dust_da.shape[3],
+        mix_layers=int((ckpt.get('config') or {}).get('mix_layers', cfg.get('mix_layers', 0))),
     ).to(device)
     missing, unexpected = model.load_state_dict(ckpt["model_state"], strict=False)
     log(f"ckpt {args.checkpoint}: epoch={ckpt.get('epoch')} val_loss={ckpt.get('val_loss')}  "
@@ -256,6 +257,14 @@ def main():
         auc0_b = np.array([_auc(p0[b], y[b]) for b in bi])
         def ok(m):
             return int(y[m].sum()) >= min_d and int((1 - y[m]).sum()) >= min_d
+        jja = np.asarray(seas) == "JJA"
+        def split_auc(p, i):                                      # (AUC summer + AUC other months) / 2 on the days i
+            m = jja[i]
+            return (_auc(p[i][m], y[i][m]) + _auc(p[i][~m], y[i][~m])) / 2
+        every = np.arange(n_val)
+        split0 = split_auc(p0, every)
+        split0_b = np.array([split_auc(p0, b) for b in bi])
+        log(f"val intact: summer-split AUC={split0:.4f}")
         rows = []
         for k in specs:
             pk = se_abl[k]                                        # [n_rep, n_val]
@@ -271,8 +280,12 @@ def main():
             for s_ in SEASONS:                                    # per-season drop (only seasons with enough dust AND no-dust days)
                 m = seas == s_
                 row[f"dAUC_{s_}"] = (_auc(p0[m], y[m]) - np.mean([_auc(pk[r][m], y[m]) for r in range(n_rep)])) if m.any() and ok(m) else np.nan
+            split_k = np.mean([split_auc(pk[r], every) for r in range(n_rep)])
+            d_split_b = split0_b - np.array([np.mean([split_auc(pk[r], b) for r in range(n_rep)]) for b in bi])
+            row.update({"split_auc": split_k, "dSplit": split0 - split_k,
+                        "dSplit_lo": np.nanpercentile(d_split_b, 2.5), "dSplit_hi": np.nanpercentile(d_split_b, 97.5)})
             rows.append(row)
-        res = pd.DataFrame(rows).sort_values("dAUC", ascending=False)
+        res = pd.DataFrame(rows).sort_values("dSplit", ascending=False)
         res.to_csv(out_dir / "ablation.csv", index=False)
         pdy = pd.DataFrame({"date": pd.to_datetime(vdates).normalize(), "label": y, "season": seas, "prob_intact": p0})
         for k in specs:
@@ -281,21 +294,21 @@ def main():
         log("\n" + res.to_string(index=False, float_format=lambda x: f"{x:.4f}"))
         with open(out_dir / "ablation_summary.txt", "w") as f:
             f.write(f"mode={args.mode} repeats={n_rep} val_days={n_val} dust_days={int(y.sum())}\n"
-                    f"intact: AUC={auc0:.4f} Brier={br0:.4f}   season-frequency baseline Brier={br_clim:.4f}\n\n"
+                    f"intact: summer-split AUC={split0:.4f} AUC={auc0:.4f} Brier={br0:.4f}   season-frequency baseline Brier={br_clim:.4f}\n\n"
                     + res.to_string(index=False, float_format=lambda x: f"{x:.4f}"))
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
         r = res.iloc[::-1]
         fig, axs = plt.subplots(1, 2, figsize=(14, 0.45 * len(r) + 2.4), sharey=True)
-        for ax, col, lab in ((axs[0], "dAUC", "AUC drop"), (axs[1], "dBrier", "Brier increase")):
+        for ax, col, lab in ((axs[0], "dSplit", "Summer-split AUC drop"), (axs[1], "dBrier", "Brier increase")):
             ax.barh(r["ablation"], r[col], color="#2a78d6",
                     xerr=[r[col] - r[f"{col}_lo"], r[f"{col}_hi"] - r[col]], capsize=3, error_kw={"ecolor": "#52514e", "elinewidth": 1.0})
             ax.axvline(0, color="#0b0b0b", linewidth=1); ax.grid(axis="x", alpha=0.3)
             ax.set_xlabel(f"{lab} when the input is removed (95% bootstrap CI over days)")
         axs[1].axvline(br_clim - br0, color="#eb6834", linestyle="--", linewidth=1.5, label="gap: season-frequency Brier - model Brier")
         axs[1].legend(frameon=False, loc="lower right")
-        fig.suptitle(f"Dust yes/no channel ablation ({args.mode}); intact AUC={auc0:.3f}, Brier={br0:.3f}  ({int(y.sum())} dust / {n_val} days)")
+        fig.suptitle(f"Dust yes/no channel ablation ({args.mode}); intact summer-split AUC={split0:.3f}, Brier={br0:.3f}  ({int(y.sum())} dust / {n_val} days)")
         fig.tight_layout()
         fig.savefig(out_dir / "ablation.png", dpi=170)
         log(f"saved {out_dir}/ablation.csv, per_day.csv, ablation_summary.txt, ablation.png")

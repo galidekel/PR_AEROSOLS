@@ -1218,6 +1218,7 @@ def main():
         dust_encoder=cfg.get("dust_encoder", "cnn"), dust_patch_size=tuple(cfg.get("dust_patch_size", [1, 6, 7])),
         T_dust=T_DUST, H_dust=dust_da.shape[2], W_dust=dust_da.shape[3],
         pos_init_std=float(cfg.get("pos_init_std", 0.02)),
+        mix_layers=int(cfg.get("mix_layers", 0)),
     ).to(device)
     if cfg.get("use_doy", False):
         primary_full.set_use_doy(True)

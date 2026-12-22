@@ -136,6 +136,7 @@ def main():
         dust_encoder=(ckpt.get('config') or {}).get('dust_encoder', cfg.get('dust_encoder', 'cnn')),
         dust_patch_size=tuple((ckpt.get('config') or {}).get('dust_patch_size', cfg.get('dust_patch_size', [1, 6, 7]))),
         T_dust=cfg['t_dust'], H_dust=dust_da.shape[2], W_dust=dust_da.shape[3],
+        mix_layers=int((ckpt.get('config') or {}).get('mix_layers', cfg.get('mix_layers', 0))),
     ).to(device)
 
     missing, unexpected = model.load_state_dict(ckpt["model_state"], strict=False)
