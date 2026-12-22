@@ -91,6 +91,7 @@ task: dust_class
 dust_rule: {aod_min: 0.1545, ae_max: 0.4605}
 fusion: concat                 # the concat8 variant (use "attn" for Gate 2)
 concat_dim: 8
+mix_layers: 0                  # self-attention layers over all tokens (dust + meteo channels) before fusion: dust <-> meteo and meteo <-> meteo (0 = off)
 summer_nodust_weight: 2.0       # extra loss weight of JJA days WITHOUT dust (1 = off); e.g. 2 makes "summer = dust" costly
 summer_dust_weight: 1.0         # extra loss weight of JJA days WITH dust (1 = off), on top of doy_loss_scale; only the ratio to summer_nodust_weight changes the summer balance
 offseason_dust_weight: 3.0       # extra loss weight of dust days in DJF/MAM/SON (1 = off), on top of doy_loss_scale; use doy_loss_scale=none to set it by hand
