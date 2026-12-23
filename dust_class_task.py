@@ -18,7 +18,7 @@ from train_main import (
 
 # architecture keys: take them from the checkpoint so inference builds the network that was trained
 NET_KEYS = ["embed_dim", "num_heads_space", "num_heads_fusion", "dropout", "out_dim", "route_patch_size",
-            "fusion", "concat_dim", "mix_layers", "use_doy", "dust_encoder", "dust_patch_size"]
+            "fusion", "concat_dim", "mix_layers", "t_dust_days", "dust_offset_days", "use_doy", "dust_encoder", "dust_patch_size"]
 # label keys: the rule that defines "dust" must be the one used in training
 LABEL_KEYS = ["task", "dust_rule", "target_agg", "min_dust_days"]
 
@@ -33,6 +33,11 @@ def sync_cfg_from_ckpt(cfg, ckpt, log=print):
         if k in cc and cc[k] != cfg.get(k):
             changed[k] = (cfg.get(k), cc[k])
             cfg[k] = tuple(cc[k]) if k in ("route_patch_size", "dust_patch_size") else cc[k]
+    if "dust_offset_days" not in cc:
+        cfg["dust_offset_days"] = 0                       # checkpoints from before this key existed used the window start
+    spd = cfg.get("steps_per_day", 8)
+    cfg["t_dust"] = int(cfg["t_dust_days"] * spd)
+    cfg["dust_offset"] = int(round(float(cfg.get("dust_offset_days", 0)) * spd))
     if changed:
         log(f"config differs from the checkpoint -> using the CHECKPOINT's value for: {changed}")
     return changed

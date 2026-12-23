@@ -128,7 +128,7 @@ def main():
         route_mean, route_std, dust_mean, dust_std,
         memmap_dir=cfg.get("memmap_dir"),
         station_name=inference_station,
-        norm_eps=cfg["norm_eps"],
+        norm_eps=cfg["norm_eps"], dust_offset=cfg["dust_offset"],
     )
 
     train_idx, val_idx, _ = make_split(full_dataset.sample_dates, cfg)

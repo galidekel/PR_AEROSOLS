@@ -51,6 +51,7 @@ area_africa: [35, -17, -10,  30]   # Africa dust source region (CAMS)
 t_step_hours: 6      # target temporal resolution (hours)
 t_in_days:    7      # route input window length (days)
 t_dust_days:  1      # dust source snapshot length (days)
+dust_offset_days: 0  # dust window start vs the route window start, in days (0 = oldest day of the 7; -2 = start 2 days earlier)
 
 # ── Data loading ──────────────────────────────────────────────────────────────
 chunk_time:       64    # dask chunk size along time axis
