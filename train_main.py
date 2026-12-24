@@ -1304,6 +1304,9 @@ def main():
                 "target_tf": tf.to_dict(),
             }, ckpt_e1)
             print(f"           ✓ saved epoch-1 checkpoint")
+            if TASK_CLS:      # val predictions of epoch 1 (same columns as val_pred_dust.csv, which holds the best epoch)
+                pd.DataFrame({"date": [d.date() for d in val_dates], "prob": prob, "label": lab,
+                              "season": [SEASON_OF_MONTH[m] for m in pd.DatetimeIndex(val_dates).month]}).to_csv(CHECKPOINT_DIR / "val_pred_dust_epoch1.csv", index=False)
 
         if score < best_val_loss:
             best_val_loss = score
