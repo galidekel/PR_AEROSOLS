@@ -1297,6 +1297,7 @@ def main():
             print(f"           summer-split AUC={cm['auc_summer_split']:.3f}")
             sel = cfg.get("select_metric", "loss")
             score = {"loss": val_loss, "auc_mean": -cm["auc_mean"], "auc_within": -cm["auc_within"], "auc_summer_split": -cm["auc_summer_split"], "auc": -cm["all"]["auc"], "brier_skill": -cm["all"]["brier_skill"]}[sel]
+            print(f"           val select metric ({sel}) = {score:.4f}   (lower is better; best so far {min(best_val_loss, score):.4f})")
         elif cfg.get("eval_aod", True):
             m = aod_metrics(predict_aod(model, val_loader, device, PRIMARY_NAME, val_dates, tf),
                             val_obs, val_dates, clim_raw, event_thr)
