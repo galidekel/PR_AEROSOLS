@@ -33,11 +33,11 @@ def sync_cfg_from_ckpt(cfg, ckpt, log=print):
         if k in cc and cc[k] != cfg.get(k):
             changed[k] = (cfg.get(k), cc[k])
             cfg[k] = tuple(cc[k]) if k in ("route_patch_size", "dust_patch_size") else cc[k]
-    if "dust_offset_days" not in cc:
-        cfg["dust_offset_days"] = 0                       # checkpoints from before this key existed used the window start
+    # the dust window actually used in training: the derived step counts saved in the checkpoint (not the *_days keys,
+    # which an older train_main did not turn into steps when they were overridden on the command line)
     spd = cfg.get("steps_per_day", 8)
-    cfg["t_dust"] = int(cfg["t_dust_days"] * spd)
-    cfg["dust_offset"] = int(round(float(cfg.get("dust_offset_days", 0)) * spd))
+    cfg["t_dust"] = int(cc["t_dust"]) if "t_dust" in cc else int(cfg["t_dust_days"] * spd)
+    cfg["dust_offset"] = int(cc.get("dust_offset", 0))     # checkpoints from before this key existed used the window start
     if changed:
         log(f"config differs from the checkpoint -> using the CHECKPOINT's value for: {changed}")
     return changed

@@ -19,16 +19,20 @@ from pr_VIT_dustmeteo import PRAfricaDustRouteMeteoNet
 # =========================================================
 # 1) CONFIG LOADER
 # =========================================================//
-def load_config(path="config.yaml"):
-    with open(path) as f:
-        cfg = yaml.safe_load(f)
-
-    # Derived time steps
+def derive_steps(cfg):
+    """Time steps derived from the *_days keys. Call again after any override of t_step_hours / t_in_days / t_dust_days / dust_offset_days."""
     steps_per_day        = 24 // cfg["t_step_hours"]
     cfg["t_in"]          = cfg["t_in_days"]  * steps_per_day
     cfg["t_dust"]        = cfg["t_dust_days"] * steps_per_day
     cfg["dust_offset"]   = int(round(float(cfg.get("dust_offset_days", 0)) * steps_per_day))   # shift of the dust window start vs the route window start (negative = earlier)
     cfg["steps_per_day"] = steps_per_day
+
+
+def load_config(path="config.yaml"):
+    with open(path) as f:
+        cfg = yaml.safe_load(f)
+
+    derive_steps(cfg)
 
     # Added to the std in the z-score (x - mean) / (std + norm_eps). It must be far below the smallest std:
     # PV's is ~2.5e-7, so the old 1e-6 shrank the PV inputs to 20-40%. Checkpoints trained before this key
@@ -916,13 +920,29 @@ def main():
                         help="Override config keys, e.g. --set target_anomaly=true target_transform=log high_aod_weight=3")
     parser.add_argument("--n_folds",  type=int, default=None, help="Cross-validation: number of contiguous time blocks")
     parser.add_argument("--val_fold", type=int, default=None, help="Cross-validation: which block (0-based) is the val set")
-    args = parser.parse_args()
+    args, extra = parser.parse_known_args()     # any other "--key value" / "--key=value" is a config override too
 
     cfg = load_config(args.config)
     apply_split_override(cfg, args.n_folds, args.val_fold)
     for kv in args.set:
         k, v = kv.split("=", 1)
         cfg[k] = yaml.safe_load(v)
+    i_ = 0
+    while i_ < len(extra):                      # e.g. --batch_size 8   or   --embed_dim=64 --use_doy true
+        tok = extra[i_]
+        if not tok.startswith("--"):
+            parser.error(f"unexpected argument {tok!r}")
+        k, eq, v = tok[2:].partition("=")
+        if not eq:
+            i_ += 1
+            if i_ >= len(extra):
+                parser.error(f"--{k} needs a value")
+            v = extra[i_]
+        if k not in cfg:
+            parser.error(f"--{k} is not a key in the config (typo?); to add a new key use --set {k}=VALUE")
+        cfg[k] = yaml.safe_load(v)
+        i_ += 1
+    derive_steps(cfg)                           # t_in / t_dust / dust_offset must follow any override of the *_days keys
     if args.run_name:
         cfg["run_name"]       = args.run_name
         cfg["checkpoint_dir"] = f"outputs/{args.run_name}"
