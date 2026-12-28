@@ -96,6 +96,8 @@ mix_layers: 0                  # self-attention layers over all tokens (dust + m
 summer_nodust_weight: 2.0       # extra loss weight of JJA days WITHOUT dust (1 = off); e.g. 2 makes "summer = dust" costly
 summer_dust_weight: 1.0         # extra loss weight of JJA days WITH dust (1 = off), on top of doy_loss_scale; only the ratio to summer_nodust_weight changes the summer balance
 offseason_dust_weight: 3.0       # extra loss weight of dust days in DJF/MAM/SON (1 = off), on top of doy_loss_scale; use doy_loss_scale=none to set it by hand
+date_weight: false               # true: each training date counts once in total (weight x 1/number of stations that have that date)
+overfit_days: 0                  # >0: sanity test, train on this many random Cape San Juan days only (no aux stations); train loss should drop near 0
 use_doy: false                # true: the model also sees the day of year (sin, cos)
 season_balance: false          # true: dust / no-dust weigh the same within each season (ranks better in rare-dust seasons, probabilities no longer calibrated)
 doy_loss_scale: none                # none | season_pos: DUST days only get weight n(no dust)/n(dust) of their season (balances the occurrences) | pos: smooth day-of-year version (1-p)/p (more in winter, ~1 in summer) | inv_var: every day 1/(p(1-p)) with p = dust frequency of that day of year in the training years (rare-dust seasons count more)

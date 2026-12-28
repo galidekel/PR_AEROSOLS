@@ -1110,6 +1110,11 @@ def main():
     )
 
     train_idx, val_idx, split_info = make_split(primary_full.sample_dates, cfg)
+    OVERFIT_N = int(cfg.get("overfit_days", 0) or 0)   # >0: sanity test, train on N random primary days only (no aux stations)
+    if OVERFIT_N > 0:
+        _rng = np.random.default_rng(0)
+        train_idx = sorted(_rng.choice(train_idx, size=min(OVERFIT_N, len(train_idx)), replace=False).tolist())
+        print(f"[overfit] training on {len(train_idx)} primary days only, no auxiliary stations")
     train_ds = Subset(primary_full, train_idx)
     val_ds   = Subset(primary_full, val_idx)
     if split_info["mode"] == "tail":
@@ -1133,7 +1138,7 @@ def main():
 
     aux_loaders = {}
     for s in STATIONS:
-        if s["name"] == PRIMARY_NAME:
+        if s["name"] == PRIMARY_NAME or OVERFIT_N > 0:
             continue
         aux_ds = PRLazyDataset(
             route_da, dust_da, station_targets[s["name"]], times, T_IN, T_DUST,
@@ -1220,6 +1225,17 @@ def main():
         for ld in aux_loaders.values():
             _sw(ld.dataset)
         print(f"[target] loss weights: season_balance={bool(cfg.get('season_balance', False))}  doy_loss_scale={doy_scale} (cap {cap:g}x)  summer_nodust_weight={summer_w:g}  summer_dust_weight={summer_dw:g}  offseason_dust_weight={off_dw:g}")
+    if cfg.get("date_weight", False):        # each training DATE counts once in total: weight x 1/(number of stations that have that date)
+        from collections import Counter
+        _sets = [(primary_full, [primary_full.sample_dates[i] for i in train_idx])] + \
+                [(ld.dataset, list(ld.dataset.sample_dates)) for ld in aux_loaders.values()]
+        _cnt = Counter(d for _, dts in _sets for d in set(dts))
+        for ds_, dts in _sets:
+            base = ds_.sample_w or {}
+            ds_.set_sample_weights({d: float(base.get(d, 1.0)) / _cnt[d] for d in dts})
+        _hist = Counter(_cnt.values())
+        print(f"[target] date_weight: {len(_cnt)} unique training dates; dates seen by 1/2/3 stations: "
+              f"{_hist.get(1, 0)}/{_hist.get(2, 0)}/{_hist.get(3, 0)}  (station-days {sum(_cnt.values())})")
     print(f"[target] outputs ({n_out}): {out_names}")
 
     # ----------------------------------------------------------
