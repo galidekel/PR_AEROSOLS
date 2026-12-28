@@ -976,7 +976,8 @@ def main():
     ROUTE_PATCH_SIZE = cfg["route_patch_size"]
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[device] {device}")
+    torch.backends.cudnn.enabled = bool(cfg.get("cudnn", True))   # false: plain CUDA kernels (the 3D-CNN dust encoder crashes in cuDNN on some lgn nodes)
+    print(f"[device] {device}  cudnn={torch.backends.cudnn.enabled}")
 
     # ----------------------------------------------------------
     # Load files (dask — lazy, no data read yet)
