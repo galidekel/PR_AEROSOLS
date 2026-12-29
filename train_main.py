@@ -608,6 +608,40 @@ def load_last(path, model, optimizer, scheduler, device):
     return st["epoch"] + 1, st["best_score"]
 
 
+_NAN_STEPS = {}
+
+
+def nan_time_steps(route_src, dust_src, cache_name=None):
+    """Bool [T]: True where any input channel has a missing value at that time step.
+    Missing ERA5 fields come as whole missing maps, so 2 probe cells per channel (a corner + the centre) are enough.
+    Cached in memory and, with cache_name, in nan_steps_<cache_name>.npy next to this file."""
+    key = (id(route_src), id(dust_src))
+    if key in _NAN_STEPS:
+        return _NAN_STEPS[key]
+    path = Path(__file__).resolve().parent / f"nan_steps_{cache_name}.npy" if cache_name else None
+    T = route_src.shape[0]
+    if path is not None and path.exists():
+        bad = np.load(path)
+        if len(bad) == T:
+            _NAN_STEPS[key] = bad
+            print(f"[nan] {int(bad.sum())} of {T} time steps have missing inputs (cached {path.name})")
+            return bad
+    def probes(src):
+        H, W = src.shape[2], src.shape[3]
+        return [(0, 0), (H // 2, W // 2)]      # one corner + the centre: each probe is ~T*C small reads, so keep few
+    bad = np.zeros(T, dtype=bool)
+    for src in (route_src, dust_src):
+        for (y, x) in probes(src):
+            for t0 in tqdm(range(0, T, 2000), desc=f"nan scan ({y},{x})", leave=False):
+                v = np.asarray(src[t0:t0 + 2000, :, y, x])     # positional indexing: memmap or DataArray, reads only the probe cell
+                bad[t0:t0 + len(v)] |= np.isnan(v).any(axis=1)
+    if path is not None:
+        np.save(path, bad)
+    _NAN_STEPS[key] = bad
+    print(f"[nan] {int(bad.sum())} of {T} time steps have missing inputs")
+    return bad
+
+
 class PRLazyDataset(Dataset):
     """
     If memmap files exist on scratch, uses np.memmap for O(1) index access.
@@ -629,9 +663,13 @@ class PRLazyDataset(Dataset):
         target_tf=None,         # TargetTransform (set later via set_target_tf, after the split is known)
         weight_cfg=None,        # (threshold, extra_weight): training samples with raw AOD > threshold count 1 + extra_weight
         dust_offset=0,          # steps: the dust window starts this far from the route-window start (negative = earlier); samples that would start before the data are dropped
+        nan_cache=None,         # name for the on-disk cache of the missing-input scan (e.g. the memmap folder name)
+        drop_nan=False,         # True: drop samples whose route or dust window contains a time step with missing inputs
+        z_clip=0.0,             # >0: clip every normalised input to [-z_clip, z_clip] (caps pv / w / precipitation outliers); 0 = off
         norm_eps=1e-12,         # added to the std in the z-score; must be far below the smallest channel std (PV ~2.5e-7)
     ):
         self.norm_eps   = float(norm_eps)
+        self.z_clip     = float(z_clip or 0.0)
         self.station_name = station_name
         self.target_tf  = target_tf
         self.use_doy    = False   # set via set_use_doy(): item gets a 4th element (sin, cos) of the target day's day-of-year
@@ -682,6 +720,11 @@ class PRLazyDataset(Dataset):
             self.use_memmap = False
 
         targets_index = pd.DatetimeIndex(targets.index).normalize()
+        bad = None
+        if drop_nan:
+            bad = nan_time_steps(self.route_src, self.dust_src,
+                                 cache_name=nan_cache or (Path(memmap_dir).name if (memmap_dir and self.use_memmap) else None))
+        n_skipped_nan = 0
         self.samples = []
         self.sample_dates = []   # parallel list — chronological split cutoffs need the actual dates
         n_skipped_leakage = 0
@@ -710,13 +753,17 @@ class PRLazyDataset(Dataset):
             if exclude_range is not None and exclude_range[0] <= t_target <= exclude_range[1]:
                 n_skipped_leakage += 1
                 continue
+            if bad is not None and (bad[i:i + T_in].any() or bad[i + self.dust_offset:i + self.dust_offset + T_dust].any()):
+                n_skipped_nan += 1
+                continue
             _row = targets.loc[t_target]
             self.samples.append((i, _row.values.astype(float) if isinstance(_row, pd.Series) else float(_row)))
             self.sample_dates.append(t_target)
 
         label = f":{station_name}" if station_name else ""
         print(f"[dataset{label}] {len(self.samples)} valid samples"
-              + (f"  ({n_skipped_leakage} dropped to avoid val leakage)" if n_skipped_leakage else ""))
+              + (f"  ({n_skipped_leakage} dropped to avoid val leakage)" if n_skipped_leakage else "")
+              + (f"  ({n_skipped_nan} dropped: missing inputs)" if n_skipped_nan else ""))
 
     def __len__(self):
         return len(self.samples)
@@ -754,13 +801,17 @@ class PRLazyDataset(Dataset):
                 self.dust_src.isel(time=slice(i + self.dust_offset, i + self.dust_offset + self.T_dust)).values
             )
 
-        x_route = torch.nan_to_num(x_route, nan=0.0)
-        x_dust  = torch.nan_to_num(x_dust,  nan=0.0)
-
+        # Normalise first, then fill missing values with 0 = the channel mean. (Filling with 0 BEFORE
+        # normalising turned a missing msl field into z = -251, a huge fake signal.)
         if self.route_mean is not None:
             x_route = (x_route - self.route_mean) / (self.route_std + self.norm_eps)
         if self.dust_mean is not None:
             x_dust = (x_dust - self.dust_mean) / (self.dust_std + self.norm_eps)
+        x_route = torch.nan_to_num(x_route, nan=0.0)
+        x_dust  = torch.nan_to_num(x_dust,  nan=0.0)
+        if self.z_clip > 0:
+            x_route = x_route.clamp(-self.z_clip, self.z_clip)
+            x_dust  = x_dust.clamp(-self.z_clip, self.z_clip)
 
         out = (x_route, x_dust, torch.as_tensor(y, dtype=torch.float32))
         if self.use_doy:
@@ -1107,7 +1158,7 @@ def main():
     primary_full = PRLazyDataset(
         route_da, dust_da, station_targets[PRIMARY_NAME], times, T_IN, T_DUST,
         route_mean, route_std, dust_mean, dust_std,
-        route_src=route_src, dust_src=dust_src, station_name=PRIMARY_NAME, norm_eps=cfg["norm_eps"], dust_offset=cfg["dust_offset"],
+        route_src=route_src, dust_src=dust_src, station_name=PRIMARY_NAME, norm_eps=cfg["norm_eps"], dust_offset=cfg["dust_offset"], z_clip=float(cfg.get("z_clip", 0) or 0), drop_nan=bool(cfg.get("drop_nan_inputs", False)), nan_cache=(Path(cfg["memmap_dir"]).name if cfg.get("memmap_dir") else None),
     )
 
     train_idx, val_idx, split_info = make_split(primary_full.sample_dates, cfg)
@@ -1144,7 +1195,7 @@ def main():
         aux_ds = PRLazyDataset(
             route_da, dust_da, station_targets[s["name"]], times, T_IN, T_DUST,
             route_mean, route_std, dust_mean, dust_std,
-            route_src=route_src, dust_src=dust_src, station_name=s["name"], norm_eps=cfg["norm_eps"], dust_offset=cfg["dust_offset"], **aux_split_kwargs,
+            route_src=route_src, dust_src=dust_src, station_name=s["name"], norm_eps=cfg["norm_eps"], dust_offset=cfg["dust_offset"], z_clip=float(cfg.get("z_clip", 0) or 0), drop_nan=bool(cfg.get("drop_nan_inputs", False)), nan_cache=(Path(cfg["memmap_dir"]).name if cfg.get("memmap_dir") else None), **aux_split_kwargs,
         )
         aux_loaders[s["name"]] = DataLoader(aux_ds, batch_size=cfg["batch_size"], shuffle=True,
                                             num_workers=0, pin_memory=device.type == "cuda")

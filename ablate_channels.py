@@ -109,7 +109,7 @@ def main():
     route_mean, route_std, dust_mean, dust_std = load_norm_stats(cfg["norm_stats_path"])
     full = PRLazyDataset(route_da, dust_da, targets, times, cfg["t_in"], cfg["t_dust"],
                          route_mean, route_std, dust_mean, dust_std,
-                         memmap_dir=cfg.get("memmap_dir"), station_name=inference_station, norm_eps=cfg["norm_eps"], dust_offset=cfg["dust_offset"])
+                         memmap_dir=cfg.get("memmap_dir"), station_name=inference_station, norm_eps=cfg["norm_eps"], dust_offset=cfg["dust_offset"], z_clip=float(cfg.get("z_clip", 0) or 0), drop_nan=bool(cfg.get("drop_nan_inputs", False)), nan_cache=(Path(cfg["memmap_dir"]).name if cfg.get("memmap_dir") else None))
     train_idx, val_idx, _ = make_split(full.sample_dates, cfg)
     n_val, n_train = len(val_idx), len(train_idx)
     val_ds = Subset(full, val_idx)

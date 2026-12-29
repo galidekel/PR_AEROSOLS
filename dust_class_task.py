@@ -18,7 +18,7 @@ from train_main import (
 
 # architecture keys: take them from the checkpoint so inference builds the network that was trained
 NET_KEYS = ["embed_dim", "num_heads_space", "num_heads_fusion", "dropout", "out_dim", "route_patch_size",
-            "fusion", "concat_dim", "mix_layers", "t_dust_days", "dust_offset_days", "use_doy", "dust_encoder", "dust_patch_size"]
+            "fusion", "concat_dim", "mix_layers", "t_dust_days", "dust_offset_days", "use_doy", "dust_encoder", "dust_patch_size", "z_clip", "drop_nan_inputs"]
 # label keys: the rule that defines "dust" must be the one used in training
 LABEL_KEYS = ["task", "dust_rule", "target_agg", "min_dust_days"]
 
