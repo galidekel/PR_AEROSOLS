@@ -973,11 +973,20 @@ def main():
     parser.add_argument("--val_fold", type=int, default=None, help="Cross-validation: which block (0-based) is the val set")
     args, extra = parser.parse_known_args()     # any other "--key value" / "--key=value" is a config override too
 
+    def _parse_value(v):                        # yaml reads "2e-5" (no dot) as a string: make it a number
+        out = yaml.safe_load(v)
+        if isinstance(out, str):
+            try:
+                out = float(out)
+            except ValueError:
+                pass
+        return out
+
     cfg = load_config(args.config)
     apply_split_override(cfg, args.n_folds, args.val_fold)
     for kv in args.set:
         k, v = kv.split("=", 1)
-        cfg[k] = yaml.safe_load(v)
+        cfg[k] = _parse_value(v)
     i_ = 0
     while i_ < len(extra):                      # e.g. --batch_size 8   or   --embed_dim=64 --use_doy true
         tok = extra[i_]
@@ -991,7 +1000,7 @@ def main():
             v = extra[i_]
         if k not in cfg:
             parser.error(f"--{k} is not a key in the config (typo?); to add a new key use --set {k}=VALUE")
-        cfg[k] = yaml.safe_load(v)
+        cfg[k] = _parse_value(v)
         i_ += 1
     derive_steps(cfg)                           # t_in / t_dust / dust_offset must follow any override of the *_days keys
     if args.run_name:
