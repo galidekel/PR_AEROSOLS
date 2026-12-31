@@ -101,6 +101,8 @@ overfit_days: 0                  # >0: sanity test, train on this many random Ca
 cudnn: true                      # false if the CNN dust encoder crashes with a cuDNN / illegal instruction error (seen on lgn nodes); slower
 z_clip: 0                        # >0: clip every normalised input to +-z_clip std (caps pv / w / precipitation outliers, e.g. 10); 0 = off
 drop_nan_inputs: false           # true: drop samples whose input window has a time step with missing ERA5 / CAMS maps (2008-09 single-level gaps)
+route_channels: [w_900, w_850, pv_700, t_850, r_850]   # ERA5 channels to use (from the e64m2 ablations); [] = all 48
+dust_lat_range: [5, 35]        # keep only these latitudes of the Africa dust box (the desert); [] = all (10S-35N)
 use_doy: false                # true: the model also sees the day of year (sin, cos)
 season_balance: false          # true: dust / no-dust weigh the same within each season (ranks better in rare-dust seasons, probabilities no longer calibrated)
 doy_loss_scale: none                # none | season_pos: DUST days only get weight n(no dust)/n(dust) of their season (balances the occurrences) | pos: smooth day-of-year version (1-p)/p (more in winter, ~1 in summer) | inv_var: every day 1/(p(1-p)) with p = dust frequency of that day of year in the training years (rare-dust seasons count more)

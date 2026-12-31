@@ -332,6 +332,32 @@ def save_norm_stats(path, route_mean, route_std, dust_mean, dust_std):
     print(f"[norm] stats saved → {path}")
 
 
+def channel_index(full_names, wanted):
+    """Positions of the wanted route channels in the data; None when all channels are used in their stored order."""
+    full_names, wanted = list(full_names), list(wanted)
+    if wanted == full_names:
+        return None
+    missing = [n for n in wanted if n not in full_names]
+    if missing:
+        raise ValueError(f"route_channels not in the data: {missing}; available: {full_names}")
+    return [full_names.index(n) for n in wanted]
+
+
+def crop_dust_lat(dust_da, lat_range):
+    """Keep only the dust-grid rows with lat_range[0] <= latitude <= lat_range[1] (e.g. [5, 35] = the desert, not the Gulf
+    of Guinea). Returns the cropped DataArray and (first_row, end_row) for slicing the memmap, or (dust_da, None) if off."""
+    if not lat_range:
+        return dust_da, None
+    lo, hi = sorted(float(v) for v in lat_range)
+    lat = np.asarray(dust_da["latitude"].values)
+    rows = np.where((lat >= lo) & (lat <= hi))[0]
+    if len(rows) == 0 or np.any(np.diff(rows) != 1):
+        raise ValueError(f"dust_lat_range {lat_range} selects no contiguous rows of latitudes {lat[0]}..{lat[-1]}")
+    r0, r1 = int(rows[0]), int(rows[-1]) + 1
+    print(f"[dust] latitude {lat[r0]:g}..{lat[r1 - 1]:g}: rows {r0}:{r1} of {len(lat)}")
+    return dust_da.isel(latitude=slice(r0, r1)), (r0, r1)
+
+
 def load_norm_stats(path):
     with open(path) as f:
         stats = json.load(f)
@@ -665,6 +691,8 @@ class PRLazyDataset(Dataset):
         dust_offset=0,          # steps: the dust window starts this far from the route-window start (negative = earlier); samples that would start before the data are dropped
         nan_cache=None,         # name for the on-disk cache of the missing-input scan (e.g. the memmap folder name)
         drop_nan=False,         # True: drop samples whose route or dust window contains a time step with missing inputs
+        dust_rows=None,         # (r0, r1): memmap only, keep dust-grid rows r0:r1 (dust_lat_range option); None = all
+        channel_idx=None,       # list of route channel positions to use (route_channels option); None = all
         z_clip=0.0,             # >0: clip every normalised input to [-z_clip, z_clip] (caps pv / w / precipitation outliers); 0 = off
         norm_eps=1e-12,         # added to the std in the z-score; must be far below the smallest channel std (PV ~2.5e-7)
     ):
@@ -680,6 +708,10 @@ class PRLazyDataset(Dataset):
         self.T_in       = T_in
         self.T_dust     = T_dust
         self.dust_offset = int(dust_offset)
+        self.channel_idx = None if channel_idx is None else list(channel_idx)
+        self.dust_rows = None if dust_rows is None else (int(dust_rows[0]), int(dust_rows[1]))
+        if self.channel_idx is not None and route_mean is not None:      # stats are stored for all channels: keep the used ones
+            route_mean, route_std = route_mean[:, self.channel_idx], route_std[:, self.channel_idx]
         self.route_mean = route_mean
         self.route_std  = route_std
         self.dust_mean  = dust_mean
@@ -788,15 +820,17 @@ class PRLazyDataset(Dataset):
 
         if self.use_memmap:
             x_route = torch.from_numpy(
-                self.route_src[i : i + self.T_in].copy()
+                self.route_src[i : i + self.T_in].copy() if self.channel_idx is None
+                else np.ascontiguousarray(self.route_src[i : i + self.T_in, self.channel_idx])   # reads only the used channels
             )
+            _a, _b = i + self.dust_offset, i + self.dust_offset + self.T_dust
             x_dust = torch.from_numpy(
-                self.dust_src[i + self.dust_offset : i + self.dust_offset + self.T_dust].copy()
+                self.dust_src[_a:_b].copy() if self.dust_rows is None
+                else np.ascontiguousarray(self.dust_src[_a:_b, :, self.dust_rows[0]:self.dust_rows[1]])
             )
         else:
-            x_route = torch.from_numpy(
-                self.route_src.isel(time=slice(i, i + self.T_in)).values
-            )
+            _r = self.route_src.isel(time=slice(i, i + self.T_in))
+            x_route = torch.from_numpy((_r if self.channel_idx is None else _r.isel(channel=self.channel_idx)).values)
             x_dust = torch.from_numpy(
                 self.dust_src.isel(time=slice(i + self.dust_offset, i + self.dust_offset + self.T_dust)).values
             )
@@ -1083,6 +1117,12 @@ def main():
 
     route_channel_names = list(route_da.coords["channel"].values)
     print(f"\nRoute: {route_da.shape}   channels: {len(route_channel_names)}")
+    CH_IDX = None
+    if cfg.get("route_channels"):                       # use only these ERA5 channels (e.g. the ones that mattered in the ablations)
+        CH_IDX = channel_index(route_channel_names, cfg["route_channels"])
+        route_channel_names = list(cfg["route_channels"])
+        print(f"[channels] using {len(route_channel_names)} of {route_da.shape[1]} route channels: {route_channel_names}")
+    dust_da, DUST_ROWS = crop_dust_lat(dust_da, cfg.get("dust_lat_range"))   # xarray path uses the cropped array; memmap path slices rows
     print(f"Dust : {dust_da.shape}")
 
     # ----------------------------------------------------------
@@ -1167,7 +1207,7 @@ def main():
     primary_full = PRLazyDataset(
         route_da, dust_da, station_targets[PRIMARY_NAME], times, T_IN, T_DUST,
         route_mean, route_std, dust_mean, dust_std,
-        route_src=route_src, dust_src=dust_src, station_name=PRIMARY_NAME, norm_eps=cfg["norm_eps"], dust_offset=cfg["dust_offset"], z_clip=float(cfg.get("z_clip", 0) or 0), drop_nan=bool(cfg.get("drop_nan_inputs", False)), nan_cache=(Path(cfg["memmap_dir"]).name if cfg.get("memmap_dir") else None),
+        route_src=route_src, dust_src=dust_src, station_name=PRIMARY_NAME, norm_eps=cfg["norm_eps"], dust_offset=cfg["dust_offset"], channel_idx=CH_IDX, dust_rows=DUST_ROWS, z_clip=float(cfg.get("z_clip", 0) or 0), drop_nan=bool(cfg.get("drop_nan_inputs", False)), nan_cache=(Path(cfg["memmap_dir"]).name if cfg.get("memmap_dir") else None),
     )
 
     train_idx, val_idx, split_info = make_split(primary_full.sample_dates, cfg)
@@ -1204,7 +1244,7 @@ def main():
         aux_ds = PRLazyDataset(
             route_da, dust_da, station_targets[s["name"]], times, T_IN, T_DUST,
             route_mean, route_std, dust_mean, dust_std,
-            route_src=route_src, dust_src=dust_src, station_name=s["name"], norm_eps=cfg["norm_eps"], dust_offset=cfg["dust_offset"], z_clip=float(cfg.get("z_clip", 0) or 0), drop_nan=bool(cfg.get("drop_nan_inputs", False)), nan_cache=(Path(cfg["memmap_dir"]).name if cfg.get("memmap_dir") else None), **aux_split_kwargs,
+            route_src=route_src, dust_src=dust_src, station_name=s["name"], norm_eps=cfg["norm_eps"], dust_offset=cfg["dust_offset"], channel_idx=CH_IDX, dust_rows=DUST_ROWS, z_clip=float(cfg.get("z_clip", 0) or 0), drop_nan=bool(cfg.get("drop_nan_inputs", False)), nan_cache=(Path(cfg["memmap_dir"]).name if cfg.get("memmap_dir") else None), **aux_split_kwargs,
         )
         aux_loaders[s["name"]] = DataLoader(aux_ds, batch_size=cfg["batch_size"], shuffle=True,
                                             num_workers=0, pin_memory=device.type == "cuda")

@@ -34,7 +34,7 @@ from torch.utils.data import DataLoader, Subset
 
 from pr_VIT_dustmeteo import PRAfricaDustRouteMeteoNet
 from train_main import (
-    load_config, load_all_files, load_norm_stats,
+    load_config, load_all_files, load_norm_stats, channel_index, crop_dust_lat,
     crop_area, build_route_dataset, build_dust_dataset,
     load_station_targets, PRLazyDataset, make_split, apply_split_override, TargetTransform, unpack_batch,
 )
@@ -120,6 +120,7 @@ def main():
 
     targets = dust_label_series(primary_cfg, cfg) if TASK_CLS else load_station_targets(primary_cfg, default_agg=cfg.get("target_agg", "median"))
 
+    dust_da, dust_rows = crop_dust_lat(dust_da, (ckpt.get("config") or {}).get("dust_lat_range"))   # same Africa rows as in training
     route_mean, route_std, dust_mean, dust_std = load_norm_stats(cfg["norm_stats_path"])
 
     full_dataset = PRLazyDataset(
@@ -128,7 +129,7 @@ def main():
         route_mean, route_std, dust_mean, dust_std,
         memmap_dir=cfg.get("memmap_dir"),
         station_name=inference_station,
-        norm_eps=cfg["norm_eps"], dust_offset=cfg["dust_offset"], z_clip=float(cfg.get("z_clip", 0) or 0), drop_nan=bool(cfg.get("drop_nan_inputs", False)), nan_cache=(Path(cfg["memmap_dir"]).name if cfg.get("memmap_dir") else None),
+        norm_eps=cfg["norm_eps"], dust_offset=cfg["dust_offset"], dust_rows=dust_rows, channel_idx=channel_index(list(route_da.coords["channel"].values), route_channel_names), z_clip=float(cfg.get("z_clip", 0) or 0), drop_nan=bool(cfg.get("drop_nan_inputs", False)), nan_cache=(Path(cfg["memmap_dir"]).name if cfg.get("memmap_dir") else None),
     )
 
     train_idx, val_idx, _ = make_split(full_dataset.sample_dates, cfg)
